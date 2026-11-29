@@ -10,13 +10,37 @@ pub struct Position {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub enum NodeKind {
-    ManualTrigger,
-    CronTrigger,
+    #[serde(alias = "ManualTrigger", alias = "CronTrigger")]
+    Start,
     Command,
-    Http,
-    Python,
     Delay,
-    Branch,
+}
+
+fn default_duration_ms() -> u64 {
+    1000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelayConfig {
+    #[serde(default = "default_duration_ms")]
+    pub duration_ms: u64,
+}
+
+impl Default for DelayConfig {
+    fn default() -> Self {
+        Self {
+            duration_ms: default_duration_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommandConfig {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -55,7 +79,7 @@ mod tests {
             name: "Example flow".to_string(),
             nodes: vec![Node {
                 id: "trigger".to_string(),
-                kind: NodeKind::ManualTrigger,
+                kind: NodeKind::Start,
                 position: Position { x: 40.0, y: 80.0 },
                 config: Value::Object(Default::default()),
             }],
@@ -69,18 +93,59 @@ mod tests {
 
     #[test]
     fn every_node_kind_round_trips() {
-        for kind in [
-            NodeKind::ManualTrigger,
-            NodeKind::CronTrigger,
-            NodeKind::Command,
-            NodeKind::Http,
-            NodeKind::Python,
-            NodeKind::Delay,
-            NodeKind::Branch,
-        ] {
+        for kind in [NodeKind::Start, NodeKind::Command, NodeKind::Delay] {
             let json = serde_json::to_string(&kind).unwrap();
             let restored: NodeKind = serde_json::from_str(&json).unwrap();
             assert_eq!(kind, restored);
         }
+    }
+
+    #[test]
+    fn legacy_trigger_kinds_load_as_start() {
+        assert_eq!(
+            serde_json::from_str::<NodeKind>("\"ManualTrigger\"").unwrap(),
+            NodeKind::Start
+        );
+        assert_eq!(
+            serde_json::from_str::<NodeKind>("\"CronTrigger\"").unwrap(),
+            NodeKind::Start
+        );
+    }
+
+    #[test]
+    fn delay_config_round_trips_and_defaults_to_one_second() {
+        let config = DelayConfig { duration_ms: 2500 };
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(json, r#"{"duration_ms":2500}"#);
+        assert_eq!(serde_json::from_str::<DelayConfig>(&json).unwrap(), config);
+        assert_eq!(
+            serde_json::from_str::<DelayConfig>("{}").unwrap(),
+            DelayConfig::default()
+        );
+    }
+
+    #[test]
+    fn command_config_round_trips_with_and_without_args() {
+        let with_args = CommandConfig {
+            program: "echo".to_string(),
+            args: vec!["hello".to_string()],
+            cwd: Some("flows".to_string()),
+        };
+        let json = serde_json::to_string(&with_args).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CommandConfig>(&json).unwrap(),
+            with_args
+        );
+
+        let without_args = CommandConfig {
+            program: "echo".to_string(),
+            args: Vec::new(),
+            cwd: None,
+        };
+        let json = serde_json::to_string(&without_args).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CommandConfig>(&json).unwrap(),
+            without_args
+        );
     }
 }

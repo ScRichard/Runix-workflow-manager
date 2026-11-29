@@ -1,37 +1,501 @@
-import { Button, HorizontalBox, VerticalBox } from "std-widgets.slint";
+import { Button, HorizontalBox, VerticalBox, ScrollView, LineEdit } from "std-widgets.slint";
+import { NodeEditor, BaseNode, Pin, PinTypes, LinkData, NodeEditorInternalCallbacks, NodeEditorComputations } from "@nodeeditor";
 
-export component MainWindow inherits Window {
-    title: "Runix Workflow Manager";
-    width: 960px;
-    height: 600px;
+export { PinTypes, NodeEditorInternalCallbacks, NodeEditorComputations }
 
-    in-out property <string> status: "Ready";
+export struct NodeRow {
+    id: int,
+    x: float,
+    y: float,
+    selected: bool,
+    title: string,
+    subtitle: string,
+    kind: string,
+    accent: color,
+    state: int,
+    kind-key: string,
+    config: string,
+    program: string,
+    args: string,
+    cwd: string,
+    enabled: bool,
+    details: string,
+    details-visible: bool,
+}
 
-    callback run-workflow();
+export struct LogRow {
+    time: string,
+    level: string,
+    message: string,
+}
 
-    VerticalBox {
-        HorizontalBox {
+component PaletteNode inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <color> accent;
+    callback clicked <=> touch.clicked;
+
+    height: 54px;
+    border-radius: 5px;
+    background: touch.has-hover ? #30343b : #292d33;
+    border-width: 1px;
+    border-color: touch.has-hover ? accent : #3c4148;
+
+    touch := TouchArea { }
+
+    Rectangle {
+        x: 0px;
+        width: 7px;
+        background: accent;
+        border-top-left-radius: 5px;
+        border-bottom-left-radius: 5px;
+    }
+
+    Text {
+        x: 18px;
+        y: 8px;
+        text: title;
+        color: white;
+        font-size: 14px;
+        font-weight: 700;
+    }
+    Text {
+        x: 18px;
+        y: 30px;
+        text: detail;
+        color: #aab1bb;
+        font-size: 11px;
+    }
+}
+
+component FlowNode inherits BaseNode {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> kind;
+    in property <bool> is-start;
+    in property <color> accent;
+    in property <int> execution-state;
+    callback right-clicked(int);
+    in property <string> execution-summary;
+    in property <bool> summary-visible;
+    callback toggle-summary(int);
+
+    node-width: 180px;
+    node-height: 72px;
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 8px;
+        background: execution-state == 1 ? #3a3322 : execution-state == 2 ? #20382a : execution-state == 3 ? #402529 : #252932;
+        border-width: root.selected ? 2px : 1px;
+        border-color: root.selected ? #62a8ff : execution-state == 1 ? #4da3ff : execution-state == 2 ? #67c587 : execution-state == 3 ? #df6b73 : #5a606a;
+
+        Rectangle {
+            x: 0px;
+            width: 8px;
+            height: parent.height;
+            background: accent;
+            border-top-left-radius: 8px;
+            border-bottom-left-radius: 8px;
+        }
+
+        Rectangle {
+            x: 0px;
+            y: -42px;
+            width: 220px;
+            height: 36px;
+            visible: root.summary-visible;
+            border-radius: 5px;
+            background: #111317;
+            border-width: 1px;
+            border-color: #59616c;
             Text {
-                text: "Runix Workflow Manager";
-                font-size: 24px;
-            }
-            Button {
-                text: "Run workflow";
-                clicked => { root.run-workflow(); }
+                x: 8px;
+                y: 5px;
+                width: parent.width - 16px;
+                height: parent.height - 10px;
+                text: "ALT  " + root.execution-summary;
+                color: #d3dae2;
+                font-size: 10px;
+                overflow: elide;
             }
         }
 
         Rectangle {
-            horizontal-stretch: 1;
-            vertical-stretch: 1;
-            background: #20242b;
-            border-radius: 8px;
+            x: 150px;
+            y: -14px;
+            width: 28px;
+            height: 20px;
+            border-radius: 4px;
+            background: #39414b;
+            Text { x: 5px; y: 3px; text: "ALT"; color: white; font-size: 9px; font-weight: 700; }
+            TouchArea { clicked => { root.toggle-summary(root.node-id); } }
+        }
 
-            Text {
-                x: 24px;
-                y: 24px;
-                text: root.status;
-                color: white;
+        Text {
+            x: 18px;
+            y: 12px;
+            text: title;
+            color: white;
+            font-size: 14px;
+            font-weight: 700;
+        }
+        Text {
+            x: 18px;
+            y: 36px;
+            text: subtitle;
+            color: #adb5bf;
+            font-size: 11px;
+            overflow: elide;
+        }
+        Text {
+            x: 18px;
+            y: 53px;
+            text: kind;
+            color: accent;
+            font-size: 9px;
+            font-weight: 700;
+        }
+    }
+
+    Pin {
+        pin-id: root.node-id * 2;
+        node-id: root.node-id;
+        pin-type: PinTypes.input;
+        node-screen-x: root.screen-x;
+        node-screen-y: root.screen-y;
+        x: -6px;
+        y: 30px;
+        parent-offset-x: 0px;
+        parent-offset-y: 0px;
+        enabled: true;
+        visible: !root.is-start;
+    }
+    Pin {
+        pin-id: root.node-id * 2 + 1;
+        node-id: root.node-id;
+        pin-type: PinTypes.output;
+        node-screen-x: root.screen-x;
+        node-screen-y: root.screen-y;
+        x: 174px;
+        y: 30px;
+        parent-offset-x: 0px;
+        parent-offset-y: 0px;
+        enabled: true;
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Runix Workflow Manager";
+    width: 1280px;
+    height: 760px;
+    background: #17191d;
+
+    in property <[NodeRow]> nodes;
+    in property <[LinkData]> links;
+    in property <[LogRow]> logs;
+    in-out property <string> status: "Ready";
+    in-out property <string> grid-commands;
+    in-out property <bool> editor-visible: false;
+    in-out property <int> editing-node-id: 0;
+    in-out property <string> edit-title: "";
+    in-out property <string> edit-config: "";
+    in-out property <string> edit-program: "";
+    in-out property <string> edit-args: "";
+    in-out property <string> edit-cwd: "";
+    in-out property <string> edit-kind: "";
+    in-out property <bool> edit-enabled: true;
+    in-out property <bool> editor-open: false;
+    in-out property <bool> file-menu-open: false;
+    in-out property <bool> settings-menu-open: false;
+    in-out property <bool> help-menu-open: false;
+    out property <float> width_: editor.width / 1px;
+    out property <float> height_: editor.height / 1px;
+
+    callback run-selected();
+    callback stop-requested();
+    callback reload-flows();
+    callback executor-event(int, int, string, string);
+    callback save-workflow();
+    callback add-node(string);
+    callback clear-logs();
+    callback delete-selected();
+    callback open-node-editor(int);
+    callback save-node(int, string, string, bool, string, string, string, string);
+    callback delete-node(int);
+    callback close-node-editor();
+    callback open-selected-node();
+    callback toggle-node-summary(int);
+    callback menu-action(string);
+
+    public function focus-editor() { editor.focus(); }
+
+    callback link-requested <=> editor.link-requested;
+    callback node-selected <=> editor.node-selected;
+    callback select-link <=> editor.select-link;
+    callback selection-cleared <=> editor.selection-cleared;
+    callback box-selection-committed <=> editor.box-selection-committed;
+    callback compute-link-at <=> editor.compute-link-at;
+
+    VerticalLayout {
+        Rectangle {
+            height: 54px;
+            background: #24272d;
+
+            Button { x: 8px; y: 10px; text: "File"; clicked => { root.file-menu-open = !root.file-menu-open; root.settings-menu-open = false; root.help-menu-open = false; } }
+            Button { x: 66px; y: 10px; text: "Settings"; clicked => { root.settings-menu-open = !root.settings-menu-open; root.file-menu-open = false; root.help-menu-open = false; } }
+            Button { x: 142px; y: 10px; text: "Help"; clicked => { root.help-menu-open = !root.help-menu-open; root.file-menu-open = false; root.settings-menu-open = false; } }
+            Text { x: 218px; y: 13px; text: "RUNIX"; color: #ff5a5f; font-size: 20px; font-weight: 900; }
+            Text { x: 288px; y: 17px; text: "Workflow Manager"; color: #dfe3e8; font-size: 14px; }
+
+            Rectangle { x: 500px; y: 15px; width: 220px; height: 24px; border-radius: 12px; background: #1c1f24; Text { x: 10px; y: 4px; text: root.status; color: #aab1bb; font-size: 11px; } }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                padding-right: 12px;
+                padding-top: 10px;
+
+                Button { text: "Delete selected"; clicked => { root.delete-selected(); } }
+                Button { text: "Save"; clicked => { root.save-workflow(); } }
+                Button { text: "Reload"; clicked => { root.reload-flows(); } }
+                Button { text: "Stop"; clicked => { root.stop-requested(); } }
+                Button { text: "Run flow"; primary: true; clicked => { root.run-selected(); } }
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            Rectangle {
+                width: 230px;
+                background: #202329;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    Text { text: "NODE PALETTE"; color: #8e97a3; font-size: 10px; font-weight: 700; }
+
+                    Text { text: "START"; color: #8e97a3; font-size: 10px; font-weight: 700; }
+                    PaletteNode { title: "Start"; detail: "One start per flow"; accent: #6ac5e8; clicked => { root.add-node("Start"); } }
+
+                    Text { text: "FUNCTIONS"; color: #8e97a3; font-size: 10px; font-weight: 700; }
+                    PaletteNode { title: "System command"; detail: "Run a process"; accent: #73bd73; clicked => { root.add-node("Command"); } }
+                    PaletteNode { title: "Delay"; detail: "Wait for a duration"; accent: #d99a59; clicked => { root.add-node("Delay"); } }
+
+                    Rectangle { vertical-stretch: 1; }
+                }
+            }
+
+            editor := NodeEditor {
+                horizontal-stretch: 1;
+                background-color: #17191d;
+                grid-color: #30343a;
+                grid-spacing: 24px;
+                links <=> root.links;
+
+                for node in root.nodes: FlowNode {
+                    node-id: node.id;
+                    world-x: node.x * 1px;
+                    world-y: node.y * 1px;
+                    selected: node.selected;
+                    title: node.title;
+                    subtitle: node.subtitle;
+                    kind: node.kind;
+                    is-start: node.kind-key == "StartManual" || node.kind-key == "StartCron";
+                    accent: node.accent;
+                    execution-state: node.state;
+                    execution-summary: node.details;
+                    summary-visible: node.details-visible;
+                    right-clicked(node-id) => { root.open-node-editor(node-id); }
+                    toggle-summary(node-id) => { root.toggle-node-summary(node-id); }
+                }
+            }
+
+            Rectangle {
+                width: 320px;
+                background: #202329;
+
+                VerticalLayout {
+                    Rectangle {
+                        height: 44px;
+                        background: #292d33;
+                        Text { x: 14px; y: 12px; text: "DEBUG"; color: #dfe3e8; font-size: 13px; font-weight: 700; }
+                        Button { x: parent.width - 72px; y: 7px; width: 60px; height: 30px; text: "Clear"; clicked => { root.clear-logs(); } }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #1b1e23;
+
+                        ScrollView {
+                            width: parent.width;
+                            height: parent.height;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 4px;
+                                alignment: start;
+
+                                for log in root.logs: Rectangle {
+                                    height: 44px;
+                                    border-radius: 4px;
+                                    background: #24282e;
+                                    Text { x: 8px; y: 5px; text: log.time; color: #7f8792; font-size: 9px; }
+                                    Text { x: 8px; y: 21px; text: log.level + "  " + log.message; color: log.level == "ERROR" ? #ef7d85 : log.level == "RUN" ? #73b7d8 : #cbd1d8; font-size: 11px; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 26px;
+            background: #24272d;
+            Button {
+                x: 8px;
+                y: 1px;
+                height: 23px;
+                text: root.editor-open ? "Close node editor" : "Open node editor";
+                clicked => {
+                    if root.editor-open {
+                        root.close-node-editor();
+                    } else {
+                        root.open-selected-node();
+                    }
+                }
+            }
+            Text { x: 170px; y: 5px; text: "Example flow"; color: #8e97a3; font-size: 10px; }
+            Text { x: parent.width - 190px; y: 5px; text: "Nodes: " + root.nodes.length + "  |  Links: " + root.links.length; color: #8e97a3; font-size: 10px; }
+        }
+    }
+
+    if root.file-menu-open : Rectangle {
+        x: 8px;
+        y: 52px;
+        width: 180px;
+        height: 174px;
+        z: 120;
+        background: #292d33;
+        border-width: 1px;
+        border-color: #4b535e;
+        VerticalLayout {
+            padding: 8px;
+            spacing: 4px;
+            Button { text: "Open config"; clicked => { root.menu-action("open"); root.file-menu-open = false; } }
+            Button { text: "Create"; clicked => { root.menu-action("create"); root.file-menu-open = false; } }
+            Button { text: "Save"; clicked => { root.menu-action("save"); root.file-menu-open = false; } }
+            Button { text: "Information"; clicked => { root.menu-action("information"); root.file-menu-open = false; } }
+        }
+    }
+
+    if root.settings-menu-open : Rectangle {
+        x: 66px;
+        y: 52px;
+        width: 180px;
+        height: 72px;
+        z: 120;
+        background: #292d33;
+        border-width: 1px;
+        border-color: #4b535e;
+        VerticalLayout {
+            padding: 8px;
+            spacing: 4px;
+            Button { text: "Preferences"; clicked => { root.menu-action("settings"); root.settings-menu-open = false; } }
+        }
+    }
+
+    if root.help-menu-open : Rectangle {
+        x: 142px;
+        y: 52px;
+        width: 180px;
+        height: 112px;
+        z: 120;
+        background: #292d33;
+        border-width: 1px;
+        border-color: #4b535e;
+        VerticalLayout {
+            padding: 8px;
+            spacing: 4px;
+            Button { text: "Help"; clicked => { root.menu-action("help"); root.help-menu-open = false; } }
+            Button { text: "Information"; clicked => { root.menu-action("information"); root.help-menu-open = false; } }
+        }
+    }
+
+    if root.editor-open && root.editor-visible : Rectangle {
+        x: 238px;
+        y: root.height - 380px;
+        width: root.width - 570px;
+        height: 338px;
+        z: 100;
+        border-radius: 8px;
+        background: #252932;
+        border-width: 1px;
+        border-color: #4b535e;
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                Text { text: "Edit node"; color: white; font-size: 17px; font-weight: 700; }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Close"; clicked => { root.close-node-editor(); } }
+            }
+
+            Text { text: "Type: " + root.edit-kind; color: #9da6b2; font-size: 11px; }
+
+            Text { text: "Name"; color: #cbd1d8; font-size: 11px; }
+            LineEdit { text <=> root.edit-title; }
+
+            if root.edit-kind == "StartManual" || root.edit-kind == "StartCron" : Button {
+                text: root.edit-enabled ? "Enabled: True" : "Enabled: False";
+                clicked => { root.edit-enabled = !root.edit-enabled; }
+            }
+            if root.edit-kind == "StartManual" || root.edit-kind == "StartCron" : Button {
+                text: root.edit-kind == "StartCron" ? "Mode: CRON (click for Manual)" : "Mode: Manual (click for CRON)";
+                clicked => {
+                    if root.edit-kind == "StartCron" {
+                        root.edit-kind = "StartManual";
+                    } else {
+                        root.edit-kind = "StartCron";
+                        if root.edit-config == "" {
+                            root.edit-config = "0 */5 * * * *";
+                        }
+                    }
+                }
+            }
+            if root.edit-kind == "StartCron" : LineEdit {
+                text <=> root.edit-config;
+                placeholder-text: "CRON expression";
+            }
+
+            if root.edit-kind == "Command" : LineEdit {
+                text <=> root.edit-program;
+                placeholder-text: "Program";
+            }
+            if root.edit-kind == "Command" : LineEdit {
+                text <=> root.edit-args;
+                placeholder-text: "Arguments (space-separated)";
+            }
+            if root.edit-kind == "Command" : LineEdit {
+                text <=> root.edit-cwd;
+                placeholder-text: "Working directory (optional)";
+            }
+            if root.edit-kind == "Delay" : LineEdit {
+                text <=> root.edit-config;
+                placeholder-text: "Milliseconds";
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: "Save node"; clicked => { root.save-node(root.editing-node-id, root.edit-title, root.edit-config, root.edit-enabled, root.edit-kind, root.edit-program, root.edit-args, root.edit-cwd); } }
+                Button { text: "Delete"; clicked => { root.delete-node(root.editing-node-id); } }
             }
         }
     }

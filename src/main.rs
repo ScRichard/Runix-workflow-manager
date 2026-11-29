@@ -3,9 +3,113 @@ mod model;
 mod scheduler;
 mod storage;
 
-use slint_node_editor as _;
+use slint::{Color, Model, SharedString, VecModel};
+use slint_node_editor::{
+    GraphLogic, LinkData, LinkPath, MovableNode, NodeEditorSetup, wire_node_editor, wire_selection,
+};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+};
 
 slint::include_modules!();
+
+struct RunRequest {
+    workflow: model::Workflow,
+    start_node_id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+fn node_id_from_pin(pin_id: i32) -> i32 {
+    pin_id / 2
+}
+
+fn normalize_link_pins(first: i32, second: i32) -> Option<(i32, i32)> {
+    match (first % 2, second % 2) {
+        (1, 0) => Some((first, second)),
+        (0, 1) => Some((second, first)),
+        _ => None,
+    }
+}
+
+impl MovableNode for NodeRow {
+    fn id(&self) -> i32 {
+        self.id
+    }
+
+    fn x(&self) -> f32 {
+        self.x
+    }
+
+    fn y(&self) -> f32 {
+        self.y
+    }
+
+    fn selected(&self) -> bool {
+        self.selected
+    }
+
+    fn set_x(&mut self, x: f32) {
+        self.x = x;
+    }
+
+    fn set_y(&mut self, y: f32) {
+        self.y = y;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn node_row(
+    id: i32,
+    x: f32,
+    y: f32,
+    title: &str,
+    subtitle: &str,
+    kind: &str,
+    accent: Color,
+    kind_key: &str,
+    config: &str,
+) -> NodeRow {
+    let details = match kind_key {
+        "StartCron" => format!("Enabled: true | CRON: {config}"),
+        "StartManual" => "Enabled: true | Manual start".to_string(),
+        "Command" => format!("Execute command: {config}"),
+        "Delay" => format!("Wait {config} ms"),
+        _ => String::new(),
+    };
+    NodeRow {
+        id,
+        x,
+        y,
+        selected: false,
+        title: SharedString::from(title),
+        subtitle: SharedString::from(subtitle),
+        kind: SharedString::from(kind),
+        accent,
+        state: 0,
+        kind_key: SharedString::from(kind_key),
+        config: SharedString::from(config),
+        program: SharedString::from(config.split_whitespace().next().unwrap_or("")),
+        args: SharedString::from(
+            config
+                .split_whitespace()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        cwd: SharedString::default(),
+        enabled: true,
+        details: SharedString::from(details),
+        details_visible: false,
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut scheduler = scheduler::Scheduler::new();
@@ -13,16 +117,929 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let window = MainWindow::new()?;
 
-    window.on_run_workflow({
-        let window_handle = window.as_weak();
-        move || {
-            let status = match run_example_workflow() {
-                Ok(message) => message,
-                Err(error) => format!("Workflow failed: {error}"),
+    let nodes = Rc::new(VecModel::<NodeRow>::from(vec![
+        node_row(
+            1,
+            80.0,
+            180.0,
+            "Start",
+            "Manual start (enabled)",
+            "TRIGGER",
+            Color::from_rgb_u8(106, 197, 232),
+            "StartManual",
+            "",
+        ),
+        node_row(
+            2,
+            330.0,
+            180.0,
+            "Command",
+            "cmd /C echo hello",
+            "COMMAND",
+            Color::from_rgb_u8(115, 189, 115),
+            "Command",
+            "cmd /C echo hello",
+        ),
+        node_row(
+            3,
+            580.0,
+            180.0,
+            "Delay",
+            "Wait 1 second",
+            "DELAY",
+            Color::from_rgb_u8(217, 154, 89),
+            "Delay",
+            "1000",
+        ),
+    ]));
+
+    let links = Rc::new(VecModel::<LinkData>::from(vec![
+        LinkData {
+            id: 1,
+            start_pin_id: 3,
+            end_pin_id: 4,
+            color: Color::from_rgb_u8(106, 197, 232),
+            selected: false,
+            line_width: 2.5,
+            status: -1,
+            accent: 0,
+            dimmed: false,
+        },
+        LinkData {
+            id: 2,
+            start_pin_id: 5,
+            end_pin_id: 6,
+            color: Color::from_rgb_u8(115, 189, 115),
+            selected: false,
+            line_width: 2.5,
+            status: -1,
+            accent: 0,
+            dimmed: false,
+        },
+    ]));
+
+    let current_path = Rc::new(RefCell::new(None::<PathBuf>));
+    let discovered = storage::scan_workflows("flows")?;
+    if let Some(loaded) = discovered.into_iter().next() {
+        let (loaded_nodes, loaded_links) = load_designer_workflow(&loaded.path)?;
+        nodes.clear();
+        for row in loaded_nodes {
+            nodes.push(row);
+        }
+        links.clear();
+        for link in loaded_links {
+            links.push(link);
+        }
+        *current_path.borrow_mut() = Some(loaded.path);
+    }
+
+    let logs = Rc::new(VecModel::<LogRow>::from(vec![
+        LogRow {
+            time: SharedString::from("now"),
+            level: SharedString::from("INFO"),
+            message: SharedString::from("Workflow editor ready"),
+        },
+        LogRow {
+            time: SharedString::from("now"),
+            level: SharedString::from("INFO"),
+            message: SharedString::from("Select Run flow to execute the active flow"),
+        },
+    ]));
+
+    window.set_nodes(nodes.clone().into());
+    window.set_links(links.clone().into());
+    window.set_logs(logs.clone().into());
+
+    let setup = NodeEditorSetup::new({
+        let nodes = nodes.clone();
+        move |node_id, dx, dy| GraphLogic::commit_drag(&nodes, node_id, dx, dy)
+    });
+
+    wire_node_editor!(window, setup);
+    wire_selection!(window, setup, nodes, links);
+
+    let (run_sender, run_receiver) = mpsc::channel::<RunRequest>();
+    let worker_window = window.as_weak();
+    thread::spawn(move || {
+        while let Ok(request) = run_receiver.recv() {
+            let weak = worker_window.clone();
+            let result = executor::execute_workflow(
+                &request.workflow,
+                &request.start_node_id,
+                &request.cancelled,
+                |event| {
+                    let weak = weak.clone();
+                    let (node_id, state, message, output) = match event {
+                        executor::NodeState::Running(id) => (
+                            id.parse().unwrap_or_default(),
+                            1,
+                            "Running".to_string(),
+                            String::new(),
+                        ),
+                        executor::NodeState::Success(id, output) => {
+                            let details = format!(
+                                "exit={:?}; stdout={}; stderr={}",
+                                output.exit_code,
+                                output.stdout.trim(),
+                                output.stderr.trim()
+                            );
+                            (
+                                id.parse().unwrap_or_default(),
+                                2,
+                                "Succeeded".to_string(),
+                                details,
+                            )
+                        }
+                        executor::NodeState::Failed(id, message) => {
+                            (id.parse().unwrap_or_default(), 3, message, String::new())
+                        }
+                        executor::NodeState::Warning(message) => (0, 0, message, String::new()),
+                        executor::NodeState::Cancelled => {
+                            (0, 4, "Execution stopped".to_string(), String::new())
+                        }
+                        executor::NodeState::Completed => {
+                            (0, 5, "Flow completed".to_string(), String::new())
+                        }
+                    };
+                    if let Err(error) = slint::invoke_from_event_loop(move || {
+                        if let Some(window) = weak.upgrade() {
+                            window.invoke_executor_event(
+                                node_id,
+                                state,
+                                SharedString::from(message),
+                                SharedString::from(output),
+                            );
+                        }
+                    }) {
+                        eprintln!("Could not deliver executor update to UI: {error}");
+                    }
+                },
+            );
+            if let Err(error) = result {
+                eprintln!("Workflow execution ended: {error}");
+            }
+        }
+    });
+
+    let controller = setup.controller().clone();
+    window
+        .global::<NodeEditorComputations>()
+        .on_compute_link_path(move |start_pin_id, end_pin_id, _version| {
+            let cache = controller.cache();
+            let cache = cache.borrow();
+            let Some((start_x, start_y, end_x, end_y)) =
+                cache.resolve_link_endpoints_world(start_pin_id, end_pin_id)
+            else {
+                return LinkPath::default();
             };
 
+            let x = start_x.min(end_x);
+            let y = start_y.min(end_y);
+            let width = (end_x - start_x).abs().max(0.1);
+            let height = (end_y - start_y).abs().max(0.1);
+            LinkPath {
+                commands: format!(
+                    "M {} {} L {} {}",
+                    start_x - x,
+                    start_y - y,
+                    end_x - x,
+                    end_y - y
+                )
+                .into(),
+                x,
+                y,
+                width,
+                height,
+            }
+        });
+
+    window.on_open_node_editor({
+        let nodes = nodes.clone();
+        let window_handle = window.as_weak();
+        move |node_id| {
             if let Some(window) = window_handle.upgrade() {
-                window.set_status(status.into());
+                for index in 0..nodes.row_count() {
+                    if let Some(mut row) = nodes.row_data(index)
+                        && row.id == node_id
+                    {
+                        row.selected = true;
+                        nodes.set_row_data(index, row.clone());
+                        window.set_editing_node_id(node_id);
+                        window.set_edit_title(row.title.clone());
+                        window.set_edit_config(row.config.clone());
+                        window.set_edit_program(row.program.clone());
+                        window.set_edit_args(row.args.clone());
+                        window.set_edit_cwd(row.cwd.clone());
+                        window.set_edit_kind(row.kind_key.clone());
+                        window.set_edit_enabled(row.enabled);
+                        window.set_editor_visible(true);
+                        window.set_editor_open(true);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    window.on_close_node_editor({
+        let window_handle = window.as_weak();
+        move || {
+            if let Some(window) = window_handle.upgrade() {
+                window.set_editor_visible(false);
+                window.set_editor_open(false);
+            }
+        }
+    });
+
+    window.on_save_node({
+        let nodes = nodes.clone();
+        let window_handle = window.as_weak();
+        move |node_id, title, config, enabled, editor_kind, program, args, cwd| {
+            for index in 0..nodes.row_count() {
+                if let Some(mut row) = nodes.row_data(index)
+                    && row.id == node_id
+                {
+                    row.title = title.clone();
+                    row.config = config.clone();
+                    row.program = program.clone();
+                    row.args = args.clone();
+                    row.cwd = cwd.clone();
+                    row.kind_key = editor_kind.clone();
+                    row.enabled = enabled;
+                    row.accent = if row.kind_key.as_str() == "StartCron" {
+                        Color::from_rgb_u8(239, 199, 94)
+                    } else if row.kind_key.as_str() == "StartManual" {
+                        Color::from_rgb_u8(106, 197, 232)
+                    } else {
+                        row.accent
+                    };
+                    row.subtitle = match row.kind_key.as_str() {
+                        "StartCron" => SharedString::from(format!("CRON: {config}")),
+                        "StartManual" => SharedString::from(if enabled {
+                            "Manual start (enabled)"
+                        } else {
+                            "Manual start (disabled)"
+                        }),
+                        "Command" => SharedString::from(format!("Run: {program} {}", args.trim())),
+                        "Delay" => SharedString::from(format!("Wait: {config} ms")),
+                        _ => SharedString::from("Configured"),
+                    };
+                    row.details = SharedString::from(match row.kind_key.as_str() {
+                        "StartCron" => format!("Enabled: {enabled} | CRON: {config}"),
+                        "StartManual" => format!("Enabled: {enabled} | Manual start"),
+                        "Command" => format!(
+                            "Execute {} {}{}",
+                            program,
+                            args,
+                            if cwd.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" in {cwd}")
+                            }
+                        ),
+                        "Delay" => format!("Wait {config} ms"),
+                        _ => String::new(),
+                    });
+                    nodes.set_row_data(index, row);
+                    break;
+                }
+            }
+            if let Some(window) = window_handle.upgrade() {
+                window.set_status(SharedString::from("Unsaved changes"));
+                window.set_editor_visible(false);
+                window.set_editor_open(false);
+            }
+        }
+    });
+
+    window.on_toggle_node_summary({
+        let nodes = nodes.clone();
+        move |node_id| {
+            for index in 0..nodes.row_count() {
+                if let Some(mut row) = nodes.row_data(index)
+                    && row.id == node_id
+                {
+                    row.details_visible = !row.details_visible;
+                    nodes.set_row_data(index, row);
+                    break;
+                }
+            }
+        }
+    });
+
+    window.on_open_selected_node({
+        let nodes = nodes.clone();
+        let window_handle = window.as_weak();
+        move || {
+            let selected = (0..nodes.row_count())
+                .filter_map(|index| nodes.row_data(index))
+                .find(|row| row.selected)
+                .map(|row| row.id);
+            if let Some(node_id) = selected
+                && let Some(window) = window_handle.upgrade()
+            {
+                window.invoke_open_node_editor(node_id);
+            }
+        }
+    });
+
+    window.on_menu_action({
+        let nodes = nodes.clone();
+        let links = links.clone();
+        let logs = logs.clone();
+        let current_path = current_path.clone();
+        let window_handle = window.as_weak();
+        move |action| {
+            let Some(window) = window_handle.upgrade() else {
+                return;
+            };
+            match action.as_str() {
+                "open" => match load_first_flow() {
+                    Ok((path, loaded_nodes, loaded_links)) => {
+                        nodes.clear();
+                        for row in loaded_nodes {
+                            nodes.push(row);
+                        }
+                        links.clear();
+                        for link in loaded_links {
+                            links.push(link);
+                        }
+                        *current_path.borrow_mut() = Some(path);
+                        window.set_status(SharedString::from("Config opened"));
+                    }
+                    Err(error) => {
+                        window.set_status(SharedString::from(format!("Open failed: {error}")));
+                        logs.push(LogRow {
+                            time: SharedString::from("now"),
+                            level: SharedString::from("ERROR"),
+                            message: SharedString::from(format!("Could not open config: {error}")),
+                        });
+                    }
+                },
+                "create" => {
+                    nodes.clear();
+                    links.clear();
+                    *current_path.borrow_mut() = None;
+                    nodes.push(node_row(
+                        1,
+                        80.0,
+                        180.0,
+                        "Start",
+                        "Manual start (enabled)",
+                        "START",
+                        Color::from_rgb_u8(106, 197, 232),
+                        "StartManual",
+                        "",
+                    ));
+                    window.set_status(SharedString::from("New flow created"));
+                }
+                "save" => {
+                    let path = current_path
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("flows/new-flow.json"));
+                    match save_designer_workflow(&nodes, &links, &path) {
+                        Ok(saved_path) => {
+                            *current_path.borrow_mut() = Some(saved_path);
+                            window.set_status(SharedString::from("Flow saved"));
+                        }
+                        Err(error) => {
+                            window.set_status(SharedString::from(format!("Save failed: {error}")));
+                            logs.push(LogRow {
+                                time: SharedString::from("now"),
+                                level: SharedString::from("ERROR"),
+                                message: SharedString::from(format!(
+                                    "Could not save flow: {error}"
+                                )),
+                            });
+                        }
+                    }
+                }
+                "information" => {
+                    window.set_status(SharedString::from(
+                        "Runix: local workflow editor; one Start node per flow",
+                    ));
+                    logs.push(LogRow {
+                        time: SharedString::from("now"),
+                        level: SharedString::from("INFO"),
+                        message: SharedString::from(
+                            "Runix supports one Start node plus Command and Delay nodes",
+                        ),
+                    });
+                }
+                "settings" => {
+                    window.set_status(SharedString::from("No additional preferences available"));
+                }
+                "help" => {
+                    window.set_status(SharedString::from(
+                        "Add nodes from the palette, connect pins, right-click to edit",
+                    ));
+                }
+                _ => {
+                    window.set_status(SharedString::from("Unknown menu action"));
+                }
+            }
+        }
+    });
+
+    window.on_reload_flows({
+        let nodes = nodes.clone();
+        let links = links.clone();
+        let logs = logs.clone();
+        let current_path = current_path.clone();
+        let window_handle = window.as_weak();
+        move || {
+            let result = storage::scan_workflows("flows")
+                .map_err(|error| error.to_string())
+                .and_then(|items| {
+                    if items.is_empty() {
+                        return Err("no valid workflow JSON files found in flows/".to_string());
+                    }
+                    let preferred = current_path.borrow().clone();
+                    let selected = preferred
+                        .as_ref()
+                        .and_then(|path| items.iter().find(|item| item.path == *path))
+                        .or_else(|| items.first())
+                        .expect("items checked as non-empty");
+                    load_designer_workflow(&selected.path).map(|(loaded_nodes, loaded_links)| {
+                        (selected.path.clone(), loaded_nodes, loaded_links)
+                    })
+                });
+            match result {
+                Ok((path, loaded_nodes, loaded_links)) => {
+                    nodes.clear();
+                    for row in loaded_nodes {
+                        nodes.push(row);
+                    }
+                    links.clear();
+                    for link in loaded_links {
+                        links.push(link);
+                    }
+                    *current_path.borrow_mut() = Some(path);
+                    if let Some(window) = window_handle.upgrade() {
+                        window.set_status(SharedString::from("Flows reloaded"));
+                    }
+                }
+                Err(error) => {
+                    logs.push(LogRow {
+                        time: SharedString::from("now"),
+                        level: SharedString::from("ERROR"),
+                        message: SharedString::from(format!("Reload failed: {error}")),
+                    });
+                    if let Some(window) = window_handle.upgrade() {
+                        window.set_status(SharedString::from(format!("Reload failed: {error}")));
+                    }
+                }
+            }
+        }
+    });
+
+    window.on_link_requested({
+        let nodes = nodes.clone();
+        let links = links.clone();
+        let logs = logs.clone();
+        let window_handle = window.as_weak();
+        move |start_pin, end_pin| {
+            let Some((start_output, end_input)) = normalize_link_pins(start_pin, end_pin) else {
+                logs.push(LogRow {
+                    time: SharedString::from("now"),
+                    level: SharedString::from("WARN"),
+                    message: SharedString::from(
+                        "Connection requires one output pin and one input pin",
+                    ),
+                });
+                return;
+            };
+            if node_id_from_pin(start_output) == node_id_from_pin(end_input) {
+                logs.push(LogRow {
+                    time: SharedString::from("now"),
+                    level: SharedString::from("WARN"),
+                    message: SharedString::from("A node cannot be connected to itself"),
+                });
+                return;
+            }
+            let target_id = end_input / 2;
+            if (0..nodes.row_count())
+                .filter_map(|index| nodes.row_data(index))
+                .any(|row| row.id == target_id && row.kind_key.as_str().starts_with("Start"))
+            {
+                logs.push(LogRow {
+                    time: SharedString::from("now"),
+                    level: SharedString::from("ERROR"),
+                    message: SharedString::from("The Start node cannot have incoming connections"),
+                });
+                return;
+            }
+
+            let duplicate = (0..links.row_count())
+                .filter_map(|index| links.row_data(index))
+                .any(|link| link.start_pin_id == start_output && link.end_pin_id == end_input);
+            if !duplicate {
+                let id = links.row_count() as i32 + 1;
+                links.push(LinkData {
+                    id,
+                    start_pin_id: start_output,
+                    end_pin_id: end_input,
+                    color: Color::from_rgb_u8(106, 197, 232),
+                    selected: false,
+                    line_width: 2.5,
+                    status: -1,
+                    accent: 0,
+                    dimmed: false,
+                });
+                logs.push(LogRow {
+                    time: SharedString::from("now"),
+                    level: SharedString::from("INFO"),
+                    message: SharedString::from("Flow connection added"),
+                });
+                if let Some(window) = window_handle.upgrade() {
+                    window.set_status(SharedString::from("Unsaved changes"));
+                }
+            }
+        }
+    });
+
+    window.on_add_node({
+        let nodes = nodes.clone();
+        let logs = logs.clone();
+        let window_handle = window.as_weak();
+        move |kind| {
+            if kind.as_str() == "Start"
+                && (0..nodes.row_count())
+                    .filter_map(|index| nodes.row_data(index))
+                    .any(|row| row.kind_key.as_str().starts_with("Start"))
+            {
+                logs.push(LogRow {
+                    time: SharedString::from("now"),
+                    level: SharedString::from("ERROR"),
+                    message: SharedString::from("A flow can contain exactly one Start node"),
+                });
+                if let Some(window) = window_handle.upgrade() {
+                    window.set_status(SharedString::from("Flow already has a Start node"));
+                }
+                return;
+            }
+
+            let next_id = (0..nodes.row_count())
+                .filter_map(|index| nodes.row_data(index))
+                .map(|row| row.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let offset = (nodes.row_count() as f32) * 28.0;
+            let (title, subtitle, kind_label, accent, kind_key, default_config) =
+                match kind.as_str() {
+                    "Start" => (
+                        "Start",
+                        "Manual start (enabled)",
+                        "TRIGGER",
+                        Color::from_rgb_u8(106, 197, 232),
+                        "StartManual",
+                        "",
+                    ),
+                    "Command" => (
+                        "System command",
+                        "Configure command",
+                        "COMMAND",
+                        Color::from_rgb_u8(115, 189, 115),
+                        "Command",
+                        "",
+                    ),
+                    "Delay" => (
+                        "Delay",
+                        "Wait for duration",
+                        "DELAY",
+                        Color::from_rgb_u8(217, 154, 89),
+                        "Delay",
+                        "1000",
+                    ),
+                    _ => (
+                        "Node",
+                        "Configure node",
+                        "NODE",
+                        Color::from_rgb_u8(160, 160, 160),
+                        "Delay",
+                        "1000",
+                    ),
+                };
+
+            nodes.push(node_row(
+                next_id,
+                220.0 + offset,
+                300.0 + offset / 3.0,
+                title,
+                subtitle,
+                kind_label,
+                accent,
+                kind_key,
+                default_config,
+            ));
+            logs.push(LogRow {
+                time: SharedString::from("now"),
+                level: SharedString::from("INFO"),
+                message: SharedString::from(format!("Added {title} node")),
+            });
+
+            if let Some(window) = window_handle.upgrade() {
+                window.set_status(SharedString::from("Unsaved changes"));
+            }
+        }
+    });
+
+    window.on_delete_node({
+        let nodes = nodes.clone();
+        let links = links.clone();
+        let logs = logs.clone();
+        let window_handle = window.as_weak();
+        move |node_id| {
+            if let Some(row) = (0..nodes.row_count())
+                .filter_map(|index| nodes.row_data(index))
+                .find(|row| row.id == node_id)
+                && row.kind_key.as_str().starts_with("Start")
+            {
+                logs.push(LogRow {
+                    time: SharedString::from("now"),
+                    level: SharedString::from("ERROR"),
+                    message: SharedString::from("A flow must keep exactly one Start node"),
+                });
+                if let Some(window) = window_handle.upgrade() {
+                    window.set_status(SharedString::from("Start node cannot be deleted"));
+                }
+                return;
+            }
+
+            let mut removed_index = None;
+            for index in 0..nodes.row_count() {
+                if nodes.row_data(index).is_some_and(|row| row.id == node_id) {
+                    removed_index = Some(index);
+                    break;
+                }
+            }
+            if let Some(index) = removed_index {
+                nodes.remove(index);
+            }
+
+            let mut remaining = Vec::new();
+            for index in 0..links.row_count() {
+                if let Some(link) = links.row_data(index) {
+                    let start_node = node_id_from_pin(link.start_pin_id);
+                    let end_node = node_id_from_pin(link.end_pin_id);
+                    if start_node != node_id && end_node != node_id {
+                        remaining.push(link);
+                    }
+                }
+            }
+            links.clear();
+            for link in remaining {
+                links.push(link);
+            }
+
+            if let Some(window) = window_handle.upgrade() {
+                window
+                    .global::<NodeEditorInternalCallbacks>()
+                    .invoke_remove_node(node_id);
+                window.set_editor_visible(false);
+                window.set_editor_open(false);
+                window.set_editing_node_id(0);
+                window.set_status(SharedString::from("Unsaved changes"));
+            }
+            logs.push(LogRow {
+                time: SharedString::from("now"),
+                level: SharedString::from("INFO"),
+                message: SharedString::from("Node deleted"),
+            });
+        }
+    });
+
+    window.on_delete_selected({
+        let nodes = nodes.clone();
+        let links = links.clone();
+        let window_handle = window.as_weak();
+        move || {
+            let mut deleted_ids = Vec::new();
+            for index in (0..nodes.row_count()).rev() {
+                if nodes
+                    .row_data(index)
+                    .is_some_and(|row| row.selected && !row.kind_key.as_str().starts_with("Start"))
+                    && let Some(row) = nodes.row_data(index)
+                {
+                    deleted_ids.push(row.id);
+                    nodes.remove(index);
+                }
+            }
+
+            let mut remaining = Vec::new();
+            for index in 0..links.row_count() {
+                if let Some(link) = links.row_data(index) {
+                    let start_node = node_id_from_pin(link.start_pin_id);
+                    let end_node = node_id_from_pin(link.end_pin_id);
+                    if !deleted_ids.contains(&start_node)
+                        && !deleted_ids.contains(&end_node)
+                        && !link.selected
+                    {
+                        remaining.push(link);
+                    }
+                }
+            }
+            links.clear();
+            for link in remaining {
+                links.push(link);
+            }
+
+            if let Some(window) = window_handle.upgrade() {
+                for id in deleted_ids {
+                    window
+                        .global::<NodeEditorInternalCallbacks>()
+                        .invoke_remove_node(id);
+                }
+                window.set_editor_visible(false);
+                window.set_editor_open(false);
+                window.set_editing_node_id(0);
+                window.set_status(SharedString::from("Unsaved changes"));
+            }
+        }
+    });
+
+    window.on_clear_logs({
+        let logs = logs.clone();
+        move || logs.clear()
+    });
+
+    window.on_save_workflow({
+        let nodes = nodes.clone();
+        let links = links.clone();
+        let current_path = current_path.clone();
+        let window_handle = window.as_weak();
+        move || {
+            let path = current_path
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("flows/new-flow.json"));
+            match save_designer_workflow(&nodes, &links, &path) {
+                Ok(saved_path) => {
+                    *current_path.borrow_mut() = Some(saved_path);
+                    if let Some(window) = window_handle.upgrade() {
+                        window.set_status(SharedString::from("Saved"));
+                    }
+                }
+                Err(error) => {
+                    if let Some(window) = window_handle.upgrade() {
+                        window.set_status(SharedString::from(format!("Save failed: {error}")));
+                    }
+                }
+            }
+        }
+    });
+
+    let is_running = Rc::new(Cell::new(false));
+    let active_cancel = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
+    window.on_run_selected({
+        let nodes = nodes.clone();
+        let links = links.clone();
+        let logs = logs.clone();
+        let run_sender = run_sender.clone();
+        let current_path = current_path.clone();
+        let is_running = is_running.clone();
+        let active_cancel = active_cancel.clone();
+        let window_handle = window.as_weak();
+        move || {
+            if is_running.get() {
+                return;
+            }
+            let path = current_path
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("flows/new-flow.json"));
+            let (id, name) = match workflow_identity(&path) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    if let Some(window) = window_handle.upgrade() {
+                        window.set_status(SharedString::from(format!("Run failed: {error}")));
+                    }
+                    return;
+                }
+            };
+            let workflow = match build_designer_workflow(&nodes, &links, &id, &name) {
+                Ok(workflow) => workflow,
+                Err(error) => {
+                    logs.push(LogRow {
+                        time: SharedString::from("now"),
+                        level: SharedString::from("ERROR"),
+                        message: SharedString::from(error.clone()),
+                    });
+                    if let Some(window) = window_handle.upgrade() {
+                        window.set_status(SharedString::from(format!("Run failed: {error}")));
+                    }
+                    return;
+                }
+            };
+            let Some(start) = workflow
+                .nodes
+                .iter()
+                .find(|node| node.kind == model::NodeKind::Start)
+            else {
+                return;
+            };
+            for index in 0..nodes.row_count() {
+                if let Some(mut row) = nodes.row_data(index) {
+                    row.state = 0;
+                    nodes.set_row_data(index, row);
+                }
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let start_node_id = start.id.clone();
+            let request = RunRequest {
+                workflow,
+                start_node_id,
+                cancelled: cancelled.clone(),
+            };
+            if let Err(error) = run_sender.send(request) {
+                let message = format!("Could not start workflow worker: {error}");
+                logs.push(LogRow {
+                    time: SharedString::from("now"),
+                    level: SharedString::from("ERROR"),
+                    message: SharedString::from(message.clone()),
+                });
+                if let Some(window) = window_handle.upgrade() {
+                    window.set_status(SharedString::from(message));
+                }
+                return;
+            }
+            *active_cancel.borrow_mut() = Some(cancelled);
+            is_running.set(true);
+            logs.push(LogRow {
+                time: SharedString::from("now"),
+                level: SharedString::from("RUN"),
+                message: SharedString::from("Starting selected flow"),
+            });
+            if let Some(window) = window_handle.upgrade() {
+                window.set_status(SharedString::from("Running flow"));
+            }
+        }
+    });
+
+    window.on_stop_requested({
+        let active_cancel = active_cancel.clone();
+        move || {
+            if let Some(cancelled) = active_cancel.borrow().as_ref() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+
+    window.on_executor_event({
+        let nodes = nodes.clone();
+        let logs = logs.clone();
+        let is_running = is_running.clone();
+        let active_cancel = active_cancel.clone();
+        let window_handle = window.as_weak();
+        move |node_id, state, message, output| {
+            if node_id != 0 {
+                for index in 0..nodes.row_count() {
+                    if let Some(mut row) = nodes.row_data(index)
+                        && row.id == node_id
+                    {
+                        row.state = state;
+                        if state == 2 {
+                            row.details = output.clone();
+                        } else if state == 3 {
+                            row.details = message.clone();
+                        }
+                        nodes.set_row_data(index, row);
+                        break;
+                    }
+                }
+            }
+            let level = match state {
+                1 => "RUN",
+                2 => "INFO",
+                3 => "ERROR",
+                4 => "WARN",
+                5 => "DONE",
+                _ => "WARN",
+            };
+            logs.push(LogRow {
+                time: SharedString::from("now"),
+                level: SharedString::from(level),
+                message: SharedString::from(if output.is_empty() {
+                    message.to_string()
+                } else {
+                    format!("{message}: {output}")
+                }),
+            });
+            if state == 3 || state == 4 || state == 5 {
+                is_running.set(false);
+                *active_cancel.borrow_mut() = None;
+            }
+            if let Some(window) = window_handle.upgrade() {
+                window.set_status(SharedString::from(match state {
+                    1 => format!("Running node {node_id}"),
+                    2 => format!("Node {node_id} succeeded"),
+                    3 => format!("Failed: {message}"),
+                    4 => "Stopped".to_string(),
+                    5 => "Completed".to_string(),
+                    _ => message.to_string(),
+                }));
             }
         }
     });
@@ -31,16 +1048,407 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run_example_workflow() -> Result<String, Box<dyn std::error::Error>> {
-    let workflow = storage::load_workflow("flows/example.json")?;
-    let executor = executor::WorkflowExecutor;
-    let context = executor::NodeCtx {
-        workflow_id: workflow.id.clone(),
-    };
+fn save_designer_workflow(
+    nodes: &Rc<VecModel<NodeRow>>,
+    links: &Rc<VecModel<LinkData>>,
+    path: &Path,
+) -> Result<PathBuf, String> {
+    let (id, name) = workflow_identity(path)?;
+    let workflow = build_designer_workflow(nodes, links, &id, &name)?;
+    validate_flow_edges(&workflow)?;
+    storage::save_workflow(path, &workflow).map_err(|error| error.to_string())?;
+    Ok(path.to_path_buf())
+}
 
-    for node in &workflow.nodes {
-        executor.execute(node, &context)?;
+fn workflow_identity(path: &Path) -> Result<(String, String), String> {
+    match storage::load_workflow(path) {
+        Ok(workflow) => Ok((workflow.id, workflow.name)),
+        Err(storage::StorageError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("new-flow")
+                .to_string();
+            Ok((id.clone(), id))
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn build_designer_workflow(
+    nodes: &Rc<VecModel<NodeRow>>,
+    links: &Rc<VecModel<LinkData>>,
+    id: &str,
+    name: &str,
+) -> Result<model::Workflow, String> {
+    let rows = (0..nodes.row_count())
+        .filter_map(|index| nodes.row_data(index))
+        .collect::<Vec<_>>();
+    let start_count = rows
+        .iter()
+        .filter(|row| row.kind_key.as_str().starts_with("Start"))
+        .count();
+    if start_count != 1 {
+        return Err(format!(
+            "a flow must contain exactly one Start node; found {start_count}"
+        ));
     }
 
-    Ok(format!("Completed workflow '{}'", workflow.name))
+    let workflow_nodes = rows
+        .iter()
+        .map(|row| -> Result<model::Node, String> {
+            let kind = match row.kind_key.as_str() {
+                "StartManual" | "StartCron" => model::NodeKind::Start,
+                "Command" => model::NodeKind::Command,
+                "Delay" => model::NodeKind::Delay,
+                other => return Err(format!("unsupported node kind '{other}'")),
+            };
+            let config = match kind {
+                model::NodeKind::Start => {
+                    if row.kind_key.as_str() == "StartCron" && row.enabled {
+                        row.config
+                            .parse::<rcron::Schedule>()
+                            .map_err(|error| format!("invalid CRON expression: {error}"))?;
+                    }
+                    serde_json::json!({
+                        "enabled": row.enabled,
+                        "mode": if row.kind_key.as_str() == "StartCron" { "Cron" } else { "Manual" },
+                        "cron": if row.kind_key.as_str() == "StartCron" { row.config.as_str() } else { "" },
+                    })
+                }
+                model::NodeKind::Command => {
+                    if row.program.trim().is_empty() {
+                        return Err("command node requires a command".to_string());
+                    }
+                    let config = model::CommandConfig {
+                        program: row.program.to_string(),
+                        args: row
+                            .args
+                            .split_whitespace()
+                            .map(str::to_string)
+                            .collect(),
+                        cwd: (!row.cwd.trim().is_empty()).then(|| row.cwd.to_string()),
+                    };
+                    serde_json::to_value(config).map_err(|error| error.to_string())?
+                }
+                model::NodeKind::Delay => {
+                    let config = model::DelayConfig {
+                        duration_ms: row
+                            .config
+                            .parse::<u64>()
+                            .map_err(|error| format!("invalid delay milliseconds: {error}"))?,
+                    };
+                    serde_json::to_value(config).map_err(|error| error.to_string())?
+                }
+            };
+            Ok(model::Node {
+                id: row.id.to_string(),
+                kind,
+                position: model::Position { x: row.x, y: row.y },
+                config,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let edges = (0..links.row_count())
+        .filter_map(|index| links.row_data(index))
+        .map(|link| {
+            let from = node_id_from_pin(link.start_pin_id).to_string();
+            let to = node_id_from_pin(link.end_pin_id).to_string();
+            model::Edge { from, to }
+        })
+        .collect();
+
+    let workflow = model::Workflow {
+        id: id.to_string(),
+        name: name.to_string(),
+        nodes: workflow_nodes,
+        edges,
+    };
+
+    validate_flow_edges(&workflow)?;
+    Ok(workflow)
+}
+
+fn load_first_flow() -> Result<(PathBuf, Vec<NodeRow>, Vec<LinkData>), String> {
+    let mut flows = storage::scan_workflows("flows").map_err(|error| error.to_string())?;
+    let loaded = flows
+        .drain(..)
+        .next()
+        .ok_or_else(|| "no valid workflow JSON files found in flows/".to_string())?;
+    let (nodes, links) = load_designer_workflow(&loaded.path)?;
+    Ok((loaded.path, nodes, links))
+}
+
+fn load_designer_workflow(path: impl AsRef<Path>) -> Result<(Vec<NodeRow>, Vec<LinkData>), String> {
+    let workflow = storage::load_workflow(path).map_err(|error| error.to_string())?;
+    validate_flow_edges(&workflow)?;
+    let mut rows = Vec::with_capacity(workflow.nodes.len());
+    for node in &workflow.nodes {
+        let id = node
+            .id
+            .parse::<i32>()
+            .map_err(|error| format!("invalid node id '{}': {error}", node.id))?;
+        let (title, subtitle, kind_label, accent, kind_key, config): (
+            &str,
+            &str,
+            &str,
+            Color,
+            &str,
+            String,
+        ) = match node.kind {
+            model::NodeKind::Start => {
+                let cron_mode = node.config.get("mode").and_then(|v| v.as_str()) == Some("Cron")
+                    || node.config.get("expression").is_some();
+                let cron = node
+                    .config
+                    .get("cron")
+                    .or_else(|| node.config.get("expression"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0 */5 * * * *");
+                (
+                    "Start",
+                    if cron_mode {
+                        "CRON start"
+                    } else {
+                        "Manual start"
+                    },
+                    "START",
+                    if cron_mode {
+                        Color::from_rgb_u8(239, 199, 94)
+                    } else {
+                        Color::from_rgb_u8(106, 197, 232)
+                    },
+                    if cron_mode {
+                        "StartCron"
+                    } else {
+                        "StartManual"
+                    },
+                    cron.to_string(),
+                )
+            }
+            model::NodeKind::Command => {
+                let command: model::CommandConfig = serde_json::from_value(node.config.clone())
+                    .map_err(|error| {
+                        format!("invalid command config for node '{}': {error}", node.id)
+                    })?;
+                if command.program.trim().is_empty() {
+                    return Err(format!("command node '{}' has no program", node.id));
+                }
+                (
+                    "Command",
+                    "Execute command",
+                    "COMMAND",
+                    Color::from_rgb_u8(115, 189, 115),
+                    "Command",
+                    format!("{} {}", command.program, command.args.join(" ")),
+                )
+            }
+            model::NodeKind::Delay => {
+                let milliseconds = node
+                    .config
+                    .get("duration_ms")
+                    .or_else(|| node.config.get("milliseconds"))
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| format!("delay node '{}' needs milliseconds", node.id))?;
+                (
+                    "Delay",
+                    "Wait in milliseconds",
+                    "DELAY",
+                    Color::from_rgb_u8(217, 154, 89),
+                    "Delay",
+                    milliseconds.to_string(),
+                )
+            }
+        };
+        let mut row = node_row(
+            id,
+            node.position.x,
+            node.position.y,
+            title,
+            subtitle,
+            kind_label,
+            accent,
+            kind_key,
+            &config,
+        );
+        if node.kind == model::NodeKind::Command {
+            let command: model::CommandConfig = serde_json::from_value(node.config.clone())
+                .map_err(|error| {
+                    format!("invalid command config for node '{}': {error}", node.id)
+                })?;
+            row.program = SharedString::from(command.program);
+            row.args = SharedString::from(command.args.join(" "));
+            row.cwd = SharedString::from(command.cwd.unwrap_or_default());
+            row.subtitle = row.program.clone();
+        }
+        row.enabled = node
+            .config
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if row.kind_key.as_str().starts_with("Start") {
+            row.subtitle = SharedString::from(match (row.kind_key.as_str(), row.enabled) {
+                ("StartCron", true) => "CRON start (enabled)",
+                ("StartCron", false) => "CRON start (disabled)",
+                (_, true) => "Manual start (enabled)",
+                (_, false) => "Manual start (disabled)",
+            });
+        }
+        row.details = SharedString::from(match row.kind_key.as_str() {
+            "StartCron" => format!("Enabled: {} | CRON: {}", row.enabled, row.config),
+            "StartManual" => format!("Enabled: {} | Manual start", row.enabled),
+            "Command" => format!(
+                "Execute {} {}{}",
+                row.program,
+                row.args,
+                if row.cwd.is_empty() {
+                    String::new()
+                } else {
+                    format!(" in {}", row.cwd)
+                }
+            ),
+            "Delay" => format!("Wait {} ms", row.config),
+            _ => String::new(),
+        });
+        rows.push(row);
+    }
+
+    let ids = rows
+        .iter()
+        .map(|row| row.id)
+        .collect::<std::collections::HashSet<_>>();
+    let mut loaded_links = Vec::with_capacity(workflow.edges.len());
+    for (index, edge) in workflow.edges.iter().enumerate() {
+        let from = edge
+            .from
+            .parse::<i32>()
+            .map_err(|error| format!("invalid edge source '{}': {error}", edge.from))?;
+        let to = edge
+            .to
+            .parse::<i32>()
+            .map_err(|error| format!("invalid edge target '{}': {error}", edge.to))?;
+        if !ids.contains(&from) || !ids.contains(&to) {
+            return Err(format!(
+                "edge references missing node: {} -> {}",
+                edge.from, edge.to
+            ));
+        }
+        let id = i32::try_from(index + 1)
+            .map_err(|error| format!("too many workflow connections: {error}"))?;
+        loaded_links.push(LinkData {
+            id,
+            start_pin_id: from * 2 + 1,
+            end_pin_id: to * 2,
+            color: Color::from_rgb_u8(106, 197, 232),
+            selected: false,
+            line_width: 2.5,
+            status: -1,
+            accent: 0,
+            dimmed: false,
+        });
+    }
+    Ok((rows, loaded_links))
+}
+
+fn validate_flow_edges(workflow: &model::Workflow) -> Result<(), String> {
+    let start_count = workflow
+        .nodes
+        .iter()
+        .filter(|node| node.kind == model::NodeKind::Start)
+        .count();
+    if start_count != 1 {
+        return Err(format!(
+            "a flow must contain exactly one Start node; found {start_count}"
+        ));
+    }
+    let start_id = workflow
+        .nodes
+        .iter()
+        .find(|node| node.kind == model::NodeKind::Start)
+        .map(|node| node.id.as_str())
+        .ok_or_else(|| "flow has no Start node".to_string())?;
+    for edge in &workflow.edges {
+        if edge.to == start_id {
+            return Err("the Start node cannot have an incoming connection".to_string());
+        }
+        if !workflow.nodes.iter().any(|node| node.id == edge.from)
+            || !workflow.nodes.iter().any(|node| node.id == edge.to)
+        {
+            return Err("connection references a missing node".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_and_output_pins_map_to_their_owning_node() {
+        assert_eq!(node_id_from_pin(2), 1);
+        assert_eq!(node_id_from_pin(3), 1);
+        assert_eq!(node_id_from_pin(4), 2);
+        assert_eq!(node_id_from_pin(5), 2);
+    }
+
+    #[test]
+    fn link_pins_normalize_regardless_of_drag_direction() {
+        assert_eq!(normalize_link_pins(3, 4), Some((3, 4)));
+        assert_eq!(normalize_link_pins(4, 3), Some((3, 4)));
+        assert_eq!(normalize_link_pins(2, 4), None);
+        assert_eq!(normalize_link_pins(3, 5), None);
+    }
+
+    fn workflow(nodes: Vec<model::Node>, edges: Vec<model::Edge>) -> model::Workflow {
+        model::Workflow {
+            id: "test".to_string(),
+            name: "Test flow".to_string(),
+            nodes,
+            edges,
+        }
+    }
+
+    fn node(id: &str, kind: model::NodeKind) -> model::Node {
+        model::Node {
+            id: id.to_string(),
+            kind,
+            position: model::Position { x: 0.0, y: 0.0 },
+            config: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn flow_requires_exactly_one_start() {
+        let empty = workflow(vec![node("1", model::NodeKind::Command)], vec![]);
+        let multiple = workflow(
+            vec![
+                node("1", model::NodeKind::Start),
+                node("2", model::NodeKind::Start),
+            ],
+            vec![],
+        );
+
+        assert!(validate_flow_edges(&empty).is_err());
+        assert!(validate_flow_edges(&multiple).is_err());
+    }
+
+    #[test]
+    fn start_cannot_have_an_incoming_connection() {
+        let flow = workflow(
+            vec![
+                node("1", model::NodeKind::Start),
+                node("2", model::NodeKind::Delay),
+            ],
+            vec![model::Edge {
+                from: "2".to_string(),
+                to: "1".to_string(),
+            }],
+        );
+
+        assert!(validate_flow_edges(&flow).is_err());
+    }
 }

@@ -19,6 +19,12 @@ pub enum StorageError {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedWorkflow {
+    pub path: PathBuf,
+    pub workflow: Workflow,
+}
+
 pub fn load_workflow(path: impl AsRef<Path>) -> Result<Workflow, StorageError> {
     let path = path.as_ref();
     let json = fs::read_to_string(path).map_err(|source| StorageError::Io {
@@ -31,7 +37,6 @@ pub fn load_workflow(path: impl AsRef<Path>) -> Result<Workflow, StorageError> {
     })
 }
 
-#[allow(dead_code)]
 pub fn save_workflow(path: impl AsRef<Path>, workflow: &Workflow) -> Result<(), StorageError> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
@@ -48,6 +53,38 @@ pub fn save_workflow(path: impl AsRef<Path>, workflow: &Workflow) -> Result<(), 
         path: path.to_path_buf(),
         source,
     })
+}
+
+pub fn scan_workflows(directory: impl AsRef<Path>) -> Result<Vec<LoadedWorkflow>, StorageError> {
+    let directory = directory.as_ref();
+    let entries = fs::read_dir(directory).map_err(|source| StorageError::Io {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+    let mut workflows = Vec::new();
+
+    for entry in entries {
+        let entry = entry.map_err(|source| StorageError::Io {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if !path.is_file()
+            || !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+
+        match load_workflow(&path) {
+            Ok(workflow) => workflows.push(LoadedWorkflow { path, workflow }),
+            Err(error) => eprintln!("Skipping invalid workflow file: {error}"),
+        }
+    }
+
+    workflows.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(workflows)
 }
 
 #[cfg(test)]
@@ -74,5 +111,24 @@ mod tests {
 
         save_workflow(&path, &workflow).unwrap();
         assert_eq!(load_workflow(&path).unwrap(), workflow);
+    }
+
+    #[test]
+    fn scan_loads_json_and_skips_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = Workflow {
+            id: "valid".to_string(),
+            name: "Valid".to_string(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        save_workflow(dir.path().join("valid.json"), &valid).unwrap();
+        fs::write(dir.path().join("invalid.json"), "{not json").unwrap();
+        fs::write(dir.path().join("ignore.txt"), "not a workflow").unwrap();
+
+        let loaded = scan_workflows(dir.path()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].workflow, valid);
+        assert_eq!(loaded[0].path.file_name().unwrap(), "valid.json");
     }
 }

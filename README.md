@@ -1,8 +1,8 @@
 # Runix-workflow-manager
 
-A lightweight local workflow automation tool with visual nodes, CRON scheduling, manual triggers, system commands, API calls, and Python execution.
+A lightweight local workflow automation tool with a visual graph editor, one Start node per flow, system commands, and delays.
 
-> **Status:** early scaffold. This README documents the intended design and the conventions the code follows. It will be updated as milestones land. Nothing here claims a feature is implemented until the corresponding milestone is merged and tested.
+Each flow has exactly one **Start** node, configured for manual or CRON mode, followed by any number of **Command** and **Delay** nodes.
 
 ---
 
@@ -15,11 +15,13 @@ It is deliberately **not** a server, not multi-user, and not distributed. It is 
 ### Features (v1 scope)
 
 - **Visual graph editor** — drag nodes, connect them, pan/zoom, powered by [`slint-node-editor`](https://github.com/tilladam/slint-node-editor).
-- **Triggers** — manual button, or CRON schedule.
-- **Node types** — manual trigger, CRON trigger, system command, HTTP request, Python script, delay, branch.
+- **Start** — one per flow, with enabled/disabled state and manual or CRON mode.
+- **Node types** — Start, system Command, and Delay.
 - **Live execution state** — nodes light up as they run, succeed, or fail.
-- **JSON persistence** — each workflow is a human-readable `.json` file in `flows/`. Edit by hand or via the UI.
-- **Reload without restart** — pick up edited flow files while the app is running.
+- **JSON persistence** — flows are loaded from and saved as human-readable `.json` files in `flows/`.
+- **Sequential execution** — one background worker keeps the UI responsive while a flow runs.
+- **Run controls** — run or stop the selected flow and reload saved flows without restarting.
+- **Node editor** — right-click a node to edit it in the bottom panel; use its ALT badge to show its execution summary.
 
 ### Explicit non-goals
 
@@ -28,15 +30,13 @@ These are out of scope by design, not by omission:
 - No web server, no browser UI, no remote access.
 - No database (SQLite or otherwise). JSON files are the store.
 - No concurrent workflow execution. Runs are sequential.
-- No background daemon. CRON fires only while the app is open.
-- No embedded Python interpreter in v1 (see [Python execution](#python-execution)).
+- No background daemon. CRON configuration is stored with the flow; automatic scheduled execution is not yet wired.
 
 ---
 
 ## Requirements
 
 - **Rust** ≥ 1.95 (Slint requirement; `slint-node-editor` requires ≥ 1.92). Verified on `rustc 1.100.1`.
-- **Python 3** on `PATH` — only if you use Python nodes.
 - **Windows / macOS / Linux** — Slint supports all three; primary development target is Windows.
 
 ---
@@ -97,57 +97,51 @@ Each workflow is one JSON file under `flows/`. The schema is owned by `src/model
   "name": "Example flow",
   "nodes": [
     {
-      "id": "trigger",
-      "kind": "ManualTrigger",
+      "id": "start",
+      "kind": "Start",
       "position": { "x": 40.0, "y": 80.0 },
-      "config": {}
+      "config": {
+        "enabled": true,
+        "mode": "Manual",
+        "cron": ""
+      }
     },
     {
       "id": "hello",
       "kind": "Command",
       "position": { "x": 280.0, "y": 80.0 },
-      "config": { "program": "echo", "args": ["hello"] }
+      "config": { "program": "echo", "args": ["hello"], "cwd": null }
     }
   ],
   "edges": [
-    { "from": "trigger", "to": "hello" }
+    { "from": "start", "to": "hello" }
   ]
 }
 ```
 
-> The exact `config` shape per `NodeKind` is defined by the `NodeKind` enum in `src/model.rs`. This example is illustrative and will be kept in sync as node types are implemented — **do not** treat fields beyond `id`, `name`, `nodes`, `edges` as stable yet.
+The Start node is required exactly once in a saved flow and cannot have incoming links. Its `mode` is `Manual` or `Cron`; the `cron` field is used in CRON mode.
 
 ### Node kinds
 
 | Kind | Purpose | Status |
 |---|---|---|
-| `ManualTrigger` | Entry point fired by a UI button | planned |
-| `CronTrigger` | Entry point fired on a CRON schedule | planned |
-| `Command` | Run a system command | planned |
-| `Http` | Make an HTTP request | planned |
-| `Python` | Run a Python script | planned |
-| `Delay` | Wait for a duration | planned |
-| `Branch` | Conditional routing | planned |
+| Kind | Purpose |
+|---|---|
+| `Start` | Required flow entry point; manual or CRON mode |
+| `Command` | Run a system program with arguments and an optional working directory |
+| `Delay` | Wait for `duration_ms` milliseconds (defaults to 1000) |
 
-Status values are honest: "planned" means not yet implemented. They will change as milestones land.
+Command-node editor arguments are space-separated; quoting/grouping arguments containing spaces is not supported. A non-zero exit code marks the node and flow as failed and displays the captured exit code, stdout, and stderr. Stop cancels Delay nodes in intervals of at most 50 ms and stops before the next node. A running system command cannot be cancelled portably, so Stop takes effect after that command exits.
 
----
+On Windows, `mkdir <directory>` (or `md <directory>`) is handled as directory creation because it is a shell builtin, not a standalone executable. Other commands are launched directly as programs; use `cmd` with `/C` in Args for other Windows shell builtins.
 
-## Python execution
-
-Python nodes run `python -u <script>` (or `python -u -c <code>`) as a **subprocess**. Rationale:
-
-- Keeps the binary free of `libpython` / PyO3 deployment complexity.
-- `-u` forces unbuffered output, which is required to stream output back to the UI — Python block-buffers stdout when redirected.
-- Isolates crashes and hangs from the host process.
-
-Consequence: **Python 3 must be installed and on `PATH`.** If you need the full CPython ecosystem inside the process, that is a future decision requiring explicit approval (see `AGENTS.md` boundaries).
+On startup, Runix scans `flows/*.json`; invalid files are reported to stderr and skipped. Reload re-scans the directory and refreshes the current flow from disk. Saving an existing flow writes back to its source file; a new untitled flow is saved as `flows/new-flow.json`.
 
 ---
 
-## CRON scheduling
+## CRON configuration
 
-CRON schedules are evaluated by a lightweight in-process scheduler (`rcron`). The scheduler ticks on a timer while the app is running. **If the app is closed, nothing fires.** This is intentional — Runix is a local desktop tool, not a daemon.
+CRON expressions can be configured on the Start node and are saved with the flow. Automatic schedule execution is not yet wired. Runix is a local desktop tool, not a daemon.
 
 ---
 
@@ -155,7 +149,7 @@ CRON schedules are evaluated by a lightweight in-process scheduler (`rcron`). Th
 
 - **`src/model.rs`** — pure types. Serde derive. No I/O, no async. Every `NodeKind` gets a JSON round-trip test.
 - **`src/executor.rs`** — sequential runner. Sync, not async. The user does not need concurrency, and the executor does not pretend to offer it.
-- **`src/scheduler.rs`** — `rcron` tick loop driven from the main thread.
+- **`src/scheduler.rs`** — in-process `rcron` scheduler support.
 - **`src/storage.rs`** — file load/save with explicit error types.
 - **`src/main.rs`** — Slint window, `slint::include_modules!()`, wires UI events to the executor via in-process channels; executor state flows back via `slint::invoke_from_event_loop`.
 

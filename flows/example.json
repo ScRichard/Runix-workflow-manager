@@ -3,22 +3,37 @@
   "name": "Example flow",
   "nodes": [
     {
-      "id": "trigger",
-      "kind": "ManualTrigger",
-      "position": { "x": 40.0, "y": 80.0 },
-      "config": {}
+      "id": "1",
+      "kind": "Start",
+      "position": {
+        "x": 80.0,
+        "y": 180.0
+      },
+      "config": {
+        "cron": "",
+        "enabled": true,
+        "mode": "Manual"
+      }
     },
     {
-      "id": "hello",
+      "id": "2",
       "kind": "Command",
-      "position": { "x": 280.0, "y": 80.0 },
+      "position": {
+        "x": 358.0,
+        "y": 187.33334
+      },
       "config": {
-        "program": "cmd",
-        "args": ["/C", "echo", "hello"]
+        "args": [
+          "test"
+        ],
+        "program": "mkdir"
       }
     }
   ],
   "edges": [
-    { "from": "trigger", "to": "hello" }
+    {
+      "from": "1",
+      "to": "2"
+    }
   ]
 }
