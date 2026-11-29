@@ -1,0 +1,38 @@
+import { Button, HorizontalBox, VerticalBox } from "std-widgets.slint";
+
+export component MainWindow inherits Window {
+    title: "Runix Workflow Manager";
+    width: 960px;
+    height: 600px;
+
+    in-out property <string> status: "Ready";
+
+    callback run-workflow();
+
+    VerticalBox {
+        HorizontalBox {
+            Text {
+                text: "Runix Workflow Manager";
+                font-size: 24px;
+            }
+            Button {
+                text: "Run workflow";
+                clicked => { root.run-workflow(); }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+            background: #20242b;
+            border-radius: 8px;
+
+            Text {
+                x: 24px;
+                y: 24px;
+                text: root.status;
+                color: white;
+            }
+        }
+    }
+}
