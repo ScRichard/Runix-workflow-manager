@@ -46,6 +46,12 @@ export struct CatalogRow {
     accent: color,
 }
 
+export struct WorkflowRow {
+    name: string,
+    path: string,
+    active: bool,
+}
+
 component WorkflowNode inherits BaseNode {
     in property <string> title;
     in property <string> subtitle;
@@ -53,6 +59,7 @@ component WorkflowNode inherits BaseNode {
     in property <color> accent;
     in property <int> state;
     callback edit-requested(int);
+    callback run-requested();
 
     node-width: 190px;
     node-height: 88px;
@@ -106,14 +113,20 @@ component WorkflowNode inherits BaseNode {
             background: #303b3e;
             border-radius: 3px;
             Text {
-                text: "EDIT";
-                color: #d9e2df;
+                text: root.kind == "TRIGGER" || root.kind == "START" ? "RUN" : "EDIT";
+                color: root.kind == "TRIGGER" || root.kind == "START" ? #82d6ad : #d9e2df;
                 font-size: 9px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
             TouchArea {
-                clicked => { root.edit-requested(root.node-id); }
+                clicked => {
+                    if root.kind == "TRIGGER" || root.kind == "START" {
+                        root.run-requested();
+                    } else {
+                        root.edit-requested(root.node-id);
+                    }
+                }
             }
         }
     }
@@ -152,6 +165,7 @@ export component MainWindow inherits Window {
     in property <[LinkData]> links;
     in property <[LogRow]> logs;
     in property <[CatalogRow]> catalog;
+    in property <[WorkflowRow]> workflows;
     in property <[ValueRow]> edit-values;
     in-out property <string> status: "Ready";
     in-out property <string> workflow-name: "Untitled Flow";
@@ -172,6 +186,7 @@ export component MainWindow inherits Window {
     in-out property <bool> settings-menu-open: false;
     in-out property <bool> help-menu-open: false;
     in-out property <bool> left-sidebar-open: true;
+    in-out property <bool> show-workflows: true;
     out property <float> width_: root.width / 1px;
     out property <float> height_: root.height / 1px;
 
@@ -181,6 +196,9 @@ export component MainWindow inherits Window {
     callback executor-event(int, int, string, string);
     callback save-workflow();
     callback add-node(string);
+    callback select-workflow(string);
+    callback create-workflow();
+    callback refresh-workflows();
     callback search-nodes(string);
     callback setting-changed(string, string);
     callback clear-logs();
@@ -290,32 +308,101 @@ export component MainWindow inherits Window {
                         }
                     }
                     if root.left-sidebar-open: VerticalLayout {
-                        padding: 8px;
-                        spacing: 6px;
-                        LineEdit {
+                        spacing: 0px;
+                        Rectangle {
                             height: 30px;
-                            placeholder-text: "Search nodes";
-                            edited(text) => { root.search-nodes(text); }
-                        }
-                        ListView {
-                            vertical-stretch: 1;
-                            for item in root.catalog: Rectangle {
-                                height: 66px;
-                                background: #232e31;
-                                border-radius: 4px;
-                                Rectangle { width: 3px; height: parent.height; background: item.accent; }
-                                VerticalLayout {
-                                    x: 12px;
-                                    y: 7px;
-                                    spacing: 2px;
-                                    Text { text: item.name; color: #dce5e1; font-size: 11px; font-weight: 700; overflow: elide; }
-                                    Text { text: item.description; color: #91a09b; font-size: 9px; wrap: word-wrap; overflow: elide; }
-                                    Text { text: item.category; color: item.accent; font-size: 8px; font-weight: 700; }
+                            background: #192124;
+                            HorizontalLayout {
+                                Text {
+                                    text: "NODES";
+                                    color: root.show-workflows ? #788985 : #82d6ad;
+                                    font-size: 9px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    TouchArea { clicked => { root.show-workflows = false; } }
                                 }
-                                TouchArea { clicked => { root.add-node(item.kind); } }
+                                Text {
+                                    text: "FLOWS";
+                                    color: root.show-workflows ? #82d6ad : #788985;
+                                    font-size: 9px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    TouchArea { clicked => { root.show-workflows = true; } }
+                                }
                             }
                         }
-                        Text { text: "Select a node type to add it to the flow"; color: #70807b; font-size: 9px; wrap: word-wrap; }
+                        if !root.show-workflows: VerticalLayout {
+                            padding: 8px;
+                            spacing: 6px;
+                            LineEdit {
+                                height: 30px;
+                                placeholder-text: "Search nodes";
+                                edited(text) => { root.search-nodes(text); }
+                            }
+                            ListView {
+                                vertical-stretch: 1;
+                                for item in root.catalog: Rectangle {
+                                    height: 66px;
+                                    background: #232e31;
+                                    border-radius: 4px;
+                                    Rectangle { width: 3px; height: parent.height; background: item.accent; }
+                                    VerticalLayout {
+                                        x: 12px;
+                                        y: 7px;
+                                        spacing: 2px;
+                                        Text { text: item.name; color: #dce5e1; font-size: 11px; font-weight: 700; overflow: elide; }
+                                        Text { text: item.description; color: #91a09b; font-size: 9px; wrap: word-wrap; overflow: elide; }
+                                        Text { text: item.category; color: item.accent; font-size: 8px; font-weight: 700; }
+                                    }
+                                    TouchArea { clicked => { root.add-node(item.kind); } }
+                                }
+                            }
+                            Text { text: "Select a node type to add it to the flow"; color: #70807b; font-size: 9px; wrap: word-wrap; }
+                        }
+                        if root.show-workflows: VerticalLayout {
+                            padding: 8px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: "+ NEW FLOW";
+                                    color: #82d6ad;
+                                    font-size: 9px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    TouchArea { clicked => { root.create-workflow(); } }
+                                }
+                                Text {
+                                    text: "REFRESH";
+                                    color: #aebbb7;
+                                    font-size: 9px;
+                                    vertical-alignment: center;
+                                    TouchArea { clicked => { root.refresh-workflows(); } }
+                                }
+                            }
+                            ListView {
+                                vertical-stretch: 1;
+                                for item in root.workflows: Rectangle {
+                                    height: 48px;
+                                    background: item.active ? #283b3a : #232e31;
+                                    border-radius: 4px;
+                                    Rectangle { width: 3px; height: parent.height; background: item.active ? #82d6ad : #465256; }
+                                    VerticalLayout {
+                                        x: 12px;
+                                        y: 5px;
+                                        spacing: 2px;
+                                        Text { text: item.name; color: #dce5e1; font-size: 10px; font-weight: 700; overflow: elide; }
+                                        Text { text: item.path; color: #91a09b; font-size: 8px; overflow: elide; }
+                                    }
+                                    TouchArea { clicked => { root.select-workflow(item.path); } }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -375,6 +462,7 @@ export component MainWindow inherits Window {
                             accent: row.accent;
                             state: row.state;
                             edit-requested(id) => { root.open-node-editor(id); }
+                            run-requested() => { root.run-selected(); }
                         }
                     }
                 }

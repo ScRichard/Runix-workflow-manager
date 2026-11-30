@@ -121,6 +121,31 @@ fn node_kind_from_key(kind: &str) -> Option<model::NodeKind> {
     }
 }
 
+fn refresh_workflow_rows(
+    workflows: &Rc<VecModel<WorkflowRow>>,
+    active_path: Option<&Path>,
+    unsaved_name: Option<&str>,
+) -> Result<(), String> {
+    let items = storage::scan_workflows("flows").map_err(|error| error.to_string())?;
+    workflows.clear();
+    for item in items {
+        let path = item.path.to_string_lossy().into_owned();
+        workflows.push(WorkflowRow {
+            name: SharedString::from(item.workflow.name),
+            active: active_path.is_some_and(|active| active == item.path.as_path()),
+            path: SharedString::from(path),
+        });
+    }
+    if let Some(name) = unsaved_name {
+        workflows.push(WorkflowRow {
+            name: SharedString::from(format!("{name} (unsaved)")),
+            path: SharedString::default(),
+            active: true,
+        });
+    }
+    Ok(())
+}
+
 fn catalog_rows(manager: &model::NodeManager, query: &str) -> Vec<CatalogRow> {
     manager
         .search(query)
@@ -310,6 +335,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ]));
 
     let current_path = Rc::new(RefCell::new(None::<PathBuf>));
+    let workflows = Rc::new(VecModel::<WorkflowRow>::from(Vec::new()));
     let discovered = storage::scan_workflows("flows")?;
     if let Some(loaded) = discovered.into_iter().next() {
         let (loaded_nodes, loaded_links) = load_designer_workflow(&loaded.path)?;
@@ -325,6 +351,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         window.set_workflow_name(SharedString::from(workflow.name));
         *current_path.borrow_mut() = Some(loaded.path);
     }
+    let active_path = current_path.borrow().clone();
+    let unsaved_name = active_path.is_none().then(|| window.get_workflow_name());
+    refresh_workflow_rows(&workflows, active_path.as_deref(), unsaved_name.as_deref())?;
 
     let logs = Rc::new(VecModel::<LogRow>::from(vec![
         LogRow {
@@ -342,6 +371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.set_nodes(nodes.clone().into());
     window.set_links(links.clone().into());
     window.set_logs(logs.clone().into());
+    window.set_workflows(workflows.clone().into());
     window.set_is_dirty(false);
     if let Err(error) = refresh_cron_schedule(&scheduler, &nodes, window.as_weak()) {
         logs.push(LogRow {
@@ -672,6 +702,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let links = links.clone();
         let logs = logs.clone();
         let current_path = current_path.clone();
+        let workflows = workflows.clone();
         let is_dirty = is_dirty.clone();
         let pending_action = pending_action.clone();
         let scheduler = scheduler.clone();
@@ -680,7 +711,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(window) = window_handle.upgrade() else {
                 return;
             };
-            if (action == "open" || action == "create" || action == "reload") && is_dirty.get() {
+            if (action == "open"
+                || action == "create"
+                || action == "reload"
+                || action.as_str().starts_with("switch:"))
+                && is_dirty.get()
+            {
                 *pending_action.borrow_mut() = Some(action.to_string());
                 window.set_unsaved_dialog_visible(true);
                 window.set_status(SharedString::from("Unsaved changes"));
@@ -711,6 +747,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ) {
                         Ok(Some(saved_path)) => {
                             *current_path.borrow_mut() = Some(saved_path);
+                            let active_path = current_path.borrow().clone();
+                            if let Err(error) =
+                                refresh_workflow_rows(&workflows, active_path.as_deref(), None)
+                            {
+                                window.set_status(SharedString::from(format!(
+                                    "Saved; flow list refresh failed: {error}"
+                                )));
+                            }
                             is_dirty.set(false);
                             window.set_is_dirty(false);
                             window.set_unsaved_dialog_visible(false);
@@ -736,6 +780,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => {}
             }
+            if let Some(path) = action.as_str().strip_prefix("switch:") {
+                let path = PathBuf::from(path);
+                let result =
+                    load_designer_workflow(&path).and_then(|(loaded_nodes, loaded_links)| {
+                        storage::load_workflow(&path)
+                            .map(|workflow| (loaded_nodes, loaded_links, workflow))
+                            .map_err(|error| error.to_string())
+                    });
+                match result {
+                    Ok((loaded_nodes, loaded_links, workflow)) => {
+                        nodes.clear();
+                        for row in loaded_nodes {
+                            nodes.push(row);
+                        }
+                        links.clear();
+                        for link in loaded_links {
+                            links.push(link);
+                        }
+                        *current_path.borrow_mut() = Some(path.clone());
+                        window.set_workflow_name(SharedString::from(workflow.name));
+                        is_dirty.set(false);
+                        window.set_is_dirty(false);
+                        if let Err(error) = refresh_workflow_rows(&workflows, Some(&path), None) {
+                            logs.push(LogRow {
+                                time: SharedString::from("now"),
+                                level: SharedString::from("ERROR"),
+                                message: SharedString::from(format!(
+                                    "Flow list refresh failed: {error}"
+                                )),
+                            });
+                        }
+                        match refresh_cron_schedule(&scheduler, &nodes, window.as_weak()) {
+                            Ok(()) => window.set_status(SharedString::from(format!(
+                                "Opened {}",
+                                path.file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("workflow.json")
+                            ))),
+                            Err(error) => window.set_status(SharedString::from(format!(
+                                "CRON schedule error: {error}"
+                            ))),
+                        }
+                    }
+                    Err(error) => {
+                        logs.push(LogRow {
+                            time: SharedString::from("now"),
+                            level: SharedString::from("ERROR"),
+                            message: SharedString::from(format!("Flow switch failed: {error}")),
+                        });
+                        window
+                            .set_status(SharedString::from(format!("Flow switch failed: {error}")));
+                    }
+                }
+                return;
+            }
             match action.as_str() {
                 "open" => {
                     if let Some(path) = pick_workflow_file() {
@@ -753,6 +852,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                         *current_path.borrow_mut() = Some(path.clone());
                                         window.set_workflow_name(SharedString::from(workflow.name));
+                                        if let Err(error) =
+                                            refresh_workflow_rows(&workflows, Some(&path), None)
+                                        {
+                                            logs.push(LogRow {
+                                                time: SharedString::from("now"),
+                                                level: SharedString::from("ERROR"),
+                                                message: SharedString::from(format!(
+                                                    "Flow list refresh failed: {error}"
+                                                )),
+                                            });
+                                        }
                                         is_dirty.set(false);
                                         window.set_is_dirty(false);
                                         match refresh_cron_schedule(
@@ -810,6 +920,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "",
                     ));
                     window.set_workflow_name(SharedString::from("Untitled Flow"));
+                    if let Err(error) =
+                        refresh_workflow_rows(&workflows, None, Some("Untitled Flow"))
+                    {
+                        logs.push(LogRow {
+                            time: SharedString::from("now"),
+                            level: SharedString::from("ERROR"),
+                            message: SharedString::from(format!(
+                                "Flow list refresh failed: {error}"
+                            )),
+                        });
+                    }
                     scheduler.borrow_mut().clear();
                     is_dirty.set(true);
                     window.set_is_dirty(true);
@@ -825,6 +946,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ) {
                         Ok(Some(saved_path)) => {
                             *current_path.borrow_mut() = Some(saved_path);
+                            let active_path = current_path.borrow().clone();
+                            if let Err(error) =
+                                refresh_workflow_rows(&workflows, active_path.as_deref(), None)
+                            {
+                                logs.push(LogRow {
+                                    time: SharedString::from("now"),
+                                    level: SharedString::from("ERROR"),
+                                    message: SharedString::from(format!(
+                                        "Flow list refresh failed: {error}"
+                                    )),
+                                });
+                            }
                             is_dirty.set(false);
                             window.set_is_dirty(false);
                             window.set_status(SharedString::from("Flow saved"));
@@ -877,6 +1010,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let links = links.clone();
         let logs = logs.clone();
         let current_path = current_path.clone();
+        let workflows = workflows.clone();
         let is_dirty = is_dirty.clone();
         let pending_action = pending_action.clone();
         let scheduler = scheduler.clone();
@@ -921,7 +1055,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     for link in loaded_links {
                         links.push(link);
                     }
-                    *current_path.borrow_mut() = Some(path);
+                    *current_path.borrow_mut() = Some(path.clone());
+                    if let Err(error) = refresh_workflow_rows(&workflows, Some(&path), None) {
+                        logs.push(LogRow {
+                            time: SharedString::from("now"),
+                            level: SharedString::from("ERROR"),
+                            message: SharedString::from(format!(
+                                "Flow list refresh failed: {error}"
+                            )),
+                        });
+                    }
                     let schedule_error = if let Some(window) = window_handle.upgrade() {
                         window.set_workflow_name(SharedString::from(workflow.name));
                         refresh_cron_schedule(&scheduler, &nodes, window.as_weak()).err()
@@ -958,6 +1101,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         window.set_status(SharedString::from(format!("Reload failed: {error}")));
                     }
                 }
+            }
+        }
+    });
+
+    window.on_select_workflow({
+        let window_handle = window.as_weak();
+        move |path| {
+            if !path.is_empty()
+                && let Some(window) = window_handle.upgrade()
+            {
+                window.invoke_menu_action(SharedString::from(format!("switch:{path}")));
+            }
+        }
+    });
+
+    window.on_create_workflow({
+        let window_handle = window.as_weak();
+        move || {
+            if let Some(window) = window_handle.upgrade() {
+                window.invoke_menu_action(SharedString::from("create"));
+            }
+        }
+    });
+
+    window.on_refresh_workflows({
+        let window_handle = window.as_weak();
+        move || {
+            if let Some(window) = window_handle.upgrade() {
+                window.invoke_reload_flows();
             }
         }
     });
@@ -1266,6 +1438,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let nodes = nodes.clone();
         let links = links.clone();
         let current_path = current_path.clone();
+        let workflows = workflows.clone();
+        let logs = logs.clone();
         let is_dirty = is_dirty.clone();
         let window_handle = window.as_weak();
         move || {
@@ -1279,6 +1453,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ) {
                     Ok(Some(saved_path)) => {
                         *current_path.borrow_mut() = Some(saved_path);
+                        let active_path = current_path.borrow().clone();
+                        if let Err(error) =
+                            refresh_workflow_rows(&workflows, active_path.as_deref(), None)
+                        {
+                            logs.push(LogRow {
+                                time: SharedString::from("now"),
+                                level: SharedString::from("ERROR"),
+                                message: SharedString::from(format!(
+                                    "Flow list refresh failed: {error}"
+                                )),
+                            });
+                        }
                         is_dirty.set(false);
                         window.set_is_dirty(false);
                         window.set_status(SharedString::from("Saved"));
