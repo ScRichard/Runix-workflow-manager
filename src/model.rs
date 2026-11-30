@@ -1,12 +1,11 @@
 mod manager;
 mod node;
 mod nodes;
-pub mod value;
 mod workflow;
 
 pub use manager::NodeManager;
 pub use node::{
-    CommandConfig, DelayConfig, FlowNode, Node, NodeCategory, NodeDefinition, NodeKind,
+    CommandConfig, DelayConfig, FlowNode, Mode, Node, NodeCategory, NodeDefinition, NodeKind,
     NodeSetting, NodeValue, SettingValue, Trigger,
 };
 pub use nodes::{CommandNode, DelayNode, StartNode};
@@ -16,7 +15,6 @@ pub use workflow::{Edge, Position, WORKFLOW_VERSION, Workflow};
 mod tests {
     use super::*;
     use serde_json::Value;
-    use value::{FloatValue, Mode, ModeValue};
 
     #[test]
     fn workflow_round_trips_through_json() {
@@ -107,19 +105,11 @@ mod tests {
     #[test]
     fn typed_setting_values_round_trip() {
         let values = [
-            SettingValue::Boolean(value::BooleanValue::new(
-                "Enabled",
-                "Whether it is enabled",
-                true,
-            )),
-            SettingValue::String(value::StringValue::new(
-                "Text",
-                "A text value",
-                "text".to_string(),
-            )),
-            SettingValue::Int(value::IntValue::new("Count", "An integer value", 42)),
-            SettingValue::Float(FloatValue::new("Amount", "A floating-point value", 1.5)),
-            SettingValue::Mode(ModeValue::default()),
+            SettingValue::Boolean(true),
+            SettingValue::String("text".to_string()),
+            SettingValue::Int(42),
+            SettingValue::Float(1.5),
+            SettingValue::Mode(Mode::Manual),
         ];
 
         for value in values {
@@ -144,14 +134,53 @@ mod tests {
             .unwrap()
             .values_from_config(&node.config);
         assert_eq!(values.len(), 1);
-        assert_eq!(
-            values[0].value,
-            SettingValue::Int(value::IntValue::new(
-                "Duration (ms)",
-                "How long this node waits before continuing",
-                1000,
-            ))
-        );
+        assert_eq!(values[0].value, SettingValue::Int(1000));
+    }
+
+    #[test]
+    fn settings_round_trip_through_node_configuration() {
+        let manager = NodeManager::default();
+
+        let cases = [
+            (
+                NodeKind::Start,
+                serde_json::json!({
+                    "enabled": false,
+                    "mode": "Cron",
+                    "cron": "*/30 * * * * *",
+                }),
+            ),
+            (
+                NodeKind::Command,
+                serde_json::json!({
+                    "program": "python",
+                    "args": ["-u", "script.py"],
+                    "cwd": "C:\\flows",
+                }),
+            ),
+            (NodeKind::Delay, serde_json::json!({ "duration_ms": 2500 })),
+        ];
+
+        for (kind, config) in cases {
+            let values = manager.values(kind, &config).unwrap();
+            let rewritten = manager.config_from_values(kind, &values).unwrap();
+
+            match kind {
+                NodeKind::Start => {
+                    assert_eq!(rewritten["enabled"], config["enabled"]);
+                    assert_eq!(rewritten["mode"], config["mode"]);
+                    assert_eq!(rewritten["cron"], config["cron"]);
+                }
+                NodeKind::Command => {
+                    assert_eq!(rewritten["program"], config["program"]);
+                    assert_eq!(rewritten["args"], config["args"]);
+                    assert_eq!(rewritten["cwd"], config["cwd"]);
+                }
+                NodeKind::Delay => {
+                    assert_eq!(rewritten["duration_ms"], config["duration_ms"]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -164,13 +193,8 @@ mod tests {
         assert_eq!(trigger.category(), NodeCategory::Trigger);
         assert!(trigger.settings().iter().any(|setting| {
             setting.key == "mode"
-                && setting.value
-                    == SettingValue::Mode(ModeValue {
-                        name: "Trigger mode".to_string(),
-                        description: "Choose manual execution or a CRON schedule".to_string(),
-                        value: Mode::Manual,
-                        options: vec![Mode::Manual, Mode::Cron],
-                    })
+                && setting.value == SettingValue::Mode(Mode::Manual)
+                && setting.description == "Choose manual execution or a CRON schedule"
         }));
 
         let command = CommandNode::default();

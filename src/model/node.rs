@@ -1,10 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use super::{
-    Position,
-    value::{BooleanValue, IntValue, ModeValue, StringValue},
-};
+use super::Position;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
@@ -57,10 +54,18 @@ pub enum NodeCategory {
     Flow,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub enum Mode {
+    Manual,
+    Cron,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NodeSetting {
     pub key: String,
     pub label: String,
+    pub description: String,
     pub value: SettingValue,
 }
 
@@ -69,11 +74,11 @@ pub type NodeValue = NodeSetting;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum SettingValue {
-    Boolean(BooleanValue),
-    String(StringValue),
-    Int(IntValue),
-    Float(super::value::FloatValue),
-    Mode(ModeValue),
+    Boolean(bool),
+    String(String),
+    Int(i64),
+    Float(f64),
+    Mode(Mode),
 }
 
 pub trait NodeDefinition {
@@ -86,6 +91,10 @@ pub trait NodeDefinition {
 
     fn values_from_config(&self, _config: &JsonValue) -> Vec<NodeValue> {
         self.values()
+    }
+
+    fn config_from_values(&self, _values: &[NodeSetting]) -> JsonValue {
+        self.default_config()
     }
 
     fn settings(&self) -> Vec<NodeSetting> {

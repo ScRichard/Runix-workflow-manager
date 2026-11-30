@@ -193,50 +193,27 @@ fn settings_for_node(manager: &model::NodeManager, row: &NodeRow) -> Vec<ValueRo
         .unwrap_or_default()
         .into_iter()
         .map(|setting| {
-            let (kind, value, description, options) = match setting.value {
-                model::SettingValue::Boolean(value) => (
-                    "boolean",
-                    value.value.to_string(),
-                    value.description,
-                    Vec::<SharedString>::new(),
-                ),
-                model::SettingValue::String(value) => (
-                    "string",
-                    value.value,
-                    value.description,
-                    Vec::<SharedString>::new(),
-                ),
-                model::SettingValue::Int(value) => (
-                    "int",
-                    value.value.to_string(),
-                    value.description,
-                    Vec::<SharedString>::new(),
-                ),
-                model::SettingValue::Float(value) => (
-                    "float",
-                    value.value.to_string(),
-                    value.description,
-                    Vec::<SharedString>::new(),
-                ),
+            let (kind, value, options) = match setting.value {
+                model::SettingValue::Boolean(value) => {
+                    ("boolean", value.to_string(), Vec::<SharedString>::new())
+                }
+                model::SettingValue::String(value) => ("string", value, Vec::<SharedString>::new()),
+                model::SettingValue::Int(value) => {
+                    ("int", value.to_string(), Vec::<SharedString>::new())
+                }
+                model::SettingValue::Float(value) => {
+                    ("float", value.to_string(), Vec::<SharedString>::new())
+                }
                 model::SettingValue::Mode(value) => (
                     "mode",
-                    match value.value {
-                        model::value::Mode::Manual => "Manual".to_string(),
-                        model::value::Mode::Cron => "Cron".to_string(),
+                    match value {
+                        model::Mode::Manual => "Manual".to_string(),
+                        model::Mode::Cron => "Cron".to_string(),
                     },
-                    value.description,
-                    value
-                        .options
-                        .into_iter()
-                        .map(|option| {
-                            SharedString::from(match option {
-                                model::value::Mode::Manual => "Manual",
-                                model::value::Mode::Cron => "Cron",
-                            })
-                        })
-                        .collect(),
+                    vec![SharedString::from("Manual"), SharedString::from("Cron")],
                 ),
             };
+            let description = setting.description;
             ValueRow {
                 key: SharedString::from(setting.key),
                 name: SharedString::from(setting.label),
@@ -1231,13 +1208,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .max()
                 .unwrap_or(0)
                 + 1;
-            let offset = (nodes.row_count() as f32) * 28.0;
+            let offset = (nodes.row_count() as f32) * 250.0;
             let Some(node_kind) = node_kind_from_key(kind.as_str()) else {
                 return;
             };
             let position = model::Position {
                 x: 220.0 + offset,
-                y: 300.0 + offset / 3.0,
+                y: 300.0,
             };
             let Some(created) = node_manager.create_node(next_id.to_string(), node_kind, position)
             else {

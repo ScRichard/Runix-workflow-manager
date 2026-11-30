@@ -68,6 +68,10 @@ impl NodeManager {
     pub fn values(&self, kind: NodeKind, config: &JsonValue) -> Option<Vec<NodeValue>> {
         Some(self.find(kind)?.values_from_config(config))
     }
+
+    pub fn config_from_values(&self, kind: NodeKind, values: &[NodeValue]) -> Option<JsonValue> {
+        Some(self.find(kind)?.config_from_values(values))
+    }
 }
 
 impl Default for NodeManager {

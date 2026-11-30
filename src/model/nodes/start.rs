@@ -1,8 +1,7 @@
 use serde_json::{Value as JsonValue, json};
 
 use crate::model::{
-    NodeCategory, NodeDefinition, NodeKind, NodeSetting, SettingValue, Trigger,
-    value::{BooleanValue, Mode, ModeValue, StringValue},
+    Mode, NodeCategory, NodeDefinition, NodeKind, NodeSetting, SettingValue, Trigger,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -34,32 +33,20 @@ impl NodeDefinition for StartNode {
             NodeSetting {
                 key: "enabled".to_string(),
                 label: "Enabled".to_string(),
-                value: SettingValue::Boolean(BooleanValue::new(
-                    "Enabled",
-                    "Whether this trigger is active",
-                    true,
-                )),
+                description: "Whether this trigger is active".to_string(),
+                value: SettingValue::Boolean(true),
             },
             NodeSetting {
                 key: "mode".to_string(),
                 label: "Trigger mode".to_string(),
-                value: SettingValue::Mode(
-                    ModeValue::new(
-                        "Trigger mode",
-                        "Choose manual execution or a CRON schedule",
-                        Mode::Manual,
-                    )
-                    .with_options(vec![Mode::Manual, Mode::Cron]),
-                ),
+                description: "Choose manual execution or a CRON schedule".to_string(),
+                value: SettingValue::Mode(Mode::Manual),
             },
             NodeSetting {
                 key: "cron".to_string(),
                 label: "CRON expression".to_string(),
-                value: SettingValue::String(StringValue::new(
-                    "CRON expression",
-                    "Six-field CRON expression used in scheduled mode",
-                    "0 */5 * * * *".to_string(),
-                )),
+                description: "Six-field CRON expression used in scheduled mode".to_string(),
+                value: SettingValue::String("0 */5 * * * *".to_string()),
             },
         ]
     }
@@ -83,25 +70,31 @@ impl NodeDefinition for StartNode {
             .unwrap_or("0 */5 * * * *");
 
         let mut values = self.values();
-        values[0].value = SettingValue::Boolean(BooleanValue::new(
-            "Enabled",
-            "Whether this trigger is active",
-            enabled,
-        ));
-        values[1].value = SettingValue::Mode(
-            ModeValue::new(
-                "Trigger mode",
-                "Choose manual execution or a CRON schedule",
-                mode,
-            )
-            .with_options(vec![Mode::Manual, Mode::Cron]),
-        );
-        values[2].value = SettingValue::String(StringValue::new(
-            "CRON expression",
-            "Six-field CRON expression used in scheduled mode",
-            cron.to_string(),
-        ));
+        values[0].value = SettingValue::Boolean(enabled);
+        values[1].value = SettingValue::Mode(mode);
+        values[2].value = SettingValue::String(cron.to_string());
         values
+    }
+
+    fn config_from_values(&self, values: &[NodeSetting]) -> JsonValue {
+        let mut enabled = true;
+        let mut mode = Mode::Manual;
+        let mut cron = "0 */5 * * * *".to_string();
+
+        for setting in values {
+            match (setting.key.as_str(), &setting.value) {
+                ("enabled", SettingValue::Boolean(value)) => enabled = *value,
+                ("mode", SettingValue::Mode(value)) => mode = *value,
+                ("cron", SettingValue::String(value)) => cron = value.clone(),
+                _ => {}
+            }
+        }
+
+        json!({
+            "enabled": enabled,
+            "mode": if mode == Mode::Cron { "Cron" } else { "Manual" },
+            "cron": cron,
+        })
     }
 }
 

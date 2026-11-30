@@ -2,7 +2,6 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::model::{
     DelayConfig, FlowNode, NodeCategory, NodeDefinition, NodeKind, NodeSetting, SettingValue,
-    value::IntValue,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -33,11 +32,8 @@ impl NodeDefinition for DelayNode {
         vec![NodeSetting {
             key: "duration_ms".to_string(),
             label: "Duration (ms)".to_string(),
-            value: SettingValue::Int(IntValue::new(
-                "Duration (ms)",
-                "How long this node waits before continuing",
-                1000,
-            )),
+            description: "How long this node waits before continuing".to_string(),
+            value: SettingValue::Int(1000),
         }]
     }
 
@@ -48,12 +44,22 @@ impl NodeDefinition for DelayNode {
         vec![NodeSetting {
             key: "duration_ms".to_string(),
             label: "Duration (ms)".to_string(),
-            value: SettingValue::Int(IntValue::new(
-                "Duration (ms)",
-                "How long this node waits before continuing",
-                i64::try_from(duration).unwrap_or(i64::MAX),
-            )),
+            description: "How long this node waits before continuing".to_string(),
+            value: SettingValue::Int(i64::try_from(duration).unwrap_or(i64::MAX)),
         }]
+    }
+
+    fn config_from_values(&self, values: &[NodeSetting]) -> JsonValue {
+        let duration_ms = values
+            .iter()
+            .find(|setting| setting.key == "duration_ms")
+            .and_then(|setting| match &setting.value {
+                SettingValue::Int(value) if *value >= 0 => u64::try_from(*value).ok(),
+                _ => None,
+            })
+            .unwrap_or(1000);
+
+        json!({ "duration_ms": duration_ms })
     }
 }
 
