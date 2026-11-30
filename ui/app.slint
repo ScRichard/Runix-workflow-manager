@@ -1,4 +1,5 @@
-import { NodeEditor, LinkData, PinTypes, NodeEditorInternalCallbacks, NodeEditorComputations } from "@nodeeditor";
+import { NodeEditor, BaseNode, Pin, LinkData, PinTypes, NodeEditorInternalCallbacks, NodeEditorComputations } from "@nodeeditor";
+import { Button, CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
 
 export { PinTypes, NodeEditorInternalCallbacks, NodeEditorComputations }
 
@@ -28,15 +29,130 @@ export struct LogRow {
     message: string,
 }
 
+export struct ValueRow {
+    key: string,
+    name: string,
+    description: string,
+    kind: string,
+    value: string,
+    options: [string],
+}
+
+export struct CatalogRow {
+    kind: string,
+    name: string,
+    description: string,
+    category: string,
+    accent: color,
+}
+
+component WorkflowNode inherits BaseNode {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> kind;
+    in property <color> accent;
+    in property <int> state;
+    callback edit-requested(int);
+
+    node-width: 190px;
+    node-height: 88px;
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: root.selected ? #283b3a : #20272b;
+        border-color: root.state == 3 ? #e26b62 : (root.state == 1 ? #e5b85c : (root.state == 2 ? #79c49a : #3c494d));
+        border-width: root.selected ? 2px : 1px;
+        border-radius: 6px;
+
+        Rectangle {
+            width: parent.width;
+            height: 4px;
+            background: root.accent;
+            border-radius: 6px;
+        }
+        Text {
+            x: 12px;
+            y: 13px;
+            width: 120px;
+            text: root.title;
+            color: #f0f3f1;
+            font-size: 13px;
+            font-weight: 700;
+            overflow: elide;
+        }
+        Text {
+            x: 12px;
+            y: 35px;
+            width: 160px;
+            text: root.subtitle;
+            color: #a4b0ae;
+            font-size: 10px;
+            overflow: elide;
+        }
+        Text {
+            x: 12px;
+            y: 63px;
+            text: root.kind;
+            color: root.accent;
+            font-size: 9px;
+            font-weight: 700;
+        }
+        Rectangle {
+            x: parent.width - 48px;
+            y: 10px;
+            width: 38px;
+            height: 20px;
+            background: #303b3e;
+            border-radius: 3px;
+            Text {
+                text: "EDIT";
+                color: #d9e2df;
+                font-size: 9px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                clicked => { root.edit-requested(root.node-id); }
+            }
+        }
+    }
+
+    Pin {
+        x: -7px;
+        y: root.node-height / 2 - 7px;
+        pin-id: root.node-id * 2;
+        node-id: root.node-id;
+        pin-type: PinTypes.input;
+        node-screen-x: root.screen-x;
+        node-screen-y: root.screen-y;
+        base-color: #9ab8ad;
+        hover-color: #e6fff2;
+    }
+    Pin {
+        x: root.node-width - 7px;
+        y: root.node-height / 2 - 7px;
+        pin-id: root.node-id * 2 + 1;
+        node-id: root.node-id;
+        pin-type: PinTypes.output;
+        node-screen-x: root.screen-x;
+        node-screen-y: root.screen-y;
+        base-color: root.accent;
+        hover-color: #f2fff8;
+    }
+}
+
 export component MainWindow inherits Window {
     title: "Runix Workflow Manager";
     width: 1280px;
     height: 760px;
-    background: #17191d;
+    background: #151a1d;
 
     in property <[NodeRow]> nodes;
     in property <[LinkData]> links;
     in property <[LogRow]> logs;
+    in property <[CatalogRow]> catalog;
+    in property <[ValueRow]> edit-values;
     in-out property <string> status: "Ready";
     in-out property <string> workflow-name: "Untitled Flow";
     in-out property <bool> is-dirty: false;
@@ -55,6 +171,7 @@ export component MainWindow inherits Window {
     in-out property <bool> file-menu-open: false;
     in-out property <bool> settings-menu-open: false;
     in-out property <bool> help-menu-open: false;
+    in-out property <bool> left-sidebar-open: true;
     out property <float> width_: root.width / 1px;
     out property <float> height_: root.height / 1px;
 
@@ -64,6 +181,8 @@ export component MainWindow inherits Window {
     callback executor-event(int, int, string, string);
     callback save-workflow();
     callback add-node(string);
+    callback search-nodes(string);
+    callback setting-changed(string, string);
     callback clear-logs();
     callback delete-selected();
     callback open-node-editor(int);
@@ -85,28 +204,323 @@ export component MainWindow inherits Window {
     callback compute-link-at <=> editor.compute-link-at;
 
     VerticalLayout {
-        // Simplified top navigation, left-aligned
+        spacing: 0px;
+
         Rectangle {
-            height: 30px;
-            background: #1d1d1d;
+            height: 20px;
+            background: #20282b;
             HorizontalLayout {
-                padding-left: 10px;
-                alignment: start;
-                Text { text: "RUNIX Workflow"; color: #ff5a5f; font-size: 14px; font-weight: 700; }
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 10px;
+                Text {
+                    text: "SAVE";
+                    color: #c9d4d0;
+                    font-size: 9px;
+                    vertical-alignment: center;
+                    TouchArea { clicked => { root.save-workflow(); } }
+                }
+                Text {
+                    text: "RUN";
+                    color: #82d6ad;
+                    font-size: 9px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    TouchArea { clicked => { root.run-selected(); } }
+                }
+                Text {
+                    text: "STOP";
+                    color: #e58b7e;
+                    font-size: 9px;
+                    vertical-alignment: center;
+                    TouchArea { clicked => { root.stop-requested(); } }
+                }
+                Rectangle { width: 1px; height: 12px; background: #465256; }
+                Text {
+                    text: root.workflow-name;
+                    color: #dbe3e0;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                Text {
+                    text: root.is-dirty ? "UNSAVED" : root.status;
+                    color: root.is-dirty ? #e8bd6b : #9aa8a6;
+                    font-size: 9px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
             }
         }
-        // Main area placeholder
-        Rectangle {
-            vertical-stretch: 1;
-            background: #2b2b2b;
-            Text { text: "Simplified UI"; color: #dfe3e8; font-size: 16px; horizontal-alignment: center; }
-        }
-    }
 
-    editor := NodeEditor {
-        width: 0px;
-        height: 0px;
-        visible: false;
-        links <=> root.links;
+        HorizontalLayout {
+            spacing: 0px;
+            vertical-stretch: 1;
+
+            Rectangle {
+                width: root.left-sidebar-open ? 190px : 34px;
+                background: #1b2225;
+                border-color: #303a3d;
+                border-width: 1px;
+                VerticalLayout {
+                    spacing: 0px;
+                    Rectangle {
+                        height: 34px;
+                        background: #1e272a;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 6px;
+                            Text {
+                                text: root.left-sidebar-open ? "NODE LIBRARY" : "+";
+                                color: #aebbb7;
+                                font-size: 10px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: root.left-sidebar-open ? "‹" : "›";
+                                color: #d6dfdc;
+                                font-size: 16px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                TouchArea { clicked => { root.left-sidebar-open = !root.left-sidebar-open; } }
+                            }
+                        }
+                    }
+                    if root.left-sidebar-open: VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        LineEdit {
+                            height: 30px;
+                            placeholder-text: "Search nodes";
+                            edited(text) => { root.search-nodes(text); }
+                        }
+                        ListView {
+                            vertical-stretch: 1;
+                            for item in root.catalog: Rectangle {
+                                height: 66px;
+                                background: #232e31;
+                                border-radius: 4px;
+                                Rectangle { width: 3px; height: parent.height; background: item.accent; }
+                                VerticalLayout {
+                                    x: 12px;
+                                    y: 7px;
+                                    spacing: 2px;
+                                    Text { text: item.name; color: #dce5e1; font-size: 11px; font-weight: 700; overflow: elide; }
+                                    Text { text: item.description; color: #91a09b; font-size: 9px; wrap: word-wrap; overflow: elide; }
+                                    Text { text: item.category; color: item.accent; font-size: 8px; font-weight: 700; }
+                                }
+                                TouchArea { clicked => { root.add-node(item.kind); } }
+                            }
+                        }
+                        Text { text: "Select a node type to add it to the flow"; color: #70807b; font-size: 9px; wrap: word-wrap; }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 0px;
+                vertical-stretch: 1;
+                Rectangle {
+                    height: 34px;
+                    background: #1b2225;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        spacing: 8px;
+                        Text { text: "FLOW"; color: #82d6ad; font-size: 9px; font-weight: 700; vertical-alignment: center; }
+                        LineEdit {
+                            width: 190px;
+                            height: 26px;
+                            text <=> root.workflow-name;
+                            edited(text) => { root.metadata-changed(text); }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Text {
+                            text: "EDIT SELECTED";
+                            color: #c6d1cd;
+                            font-size: 9px;
+                            vertical-alignment: center;
+                            TouchArea { clicked => { root.open-selected-node(); } }
+                        }
+                        Text {
+                            text: "DELETE";
+                            color: #df8d82;
+                            font-size: 9px;
+                            vertical-alignment: center;
+                            TouchArea { clicked => { root.delete-selected(); } }
+                        }
+                        Rectangle { width: 8px; }
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: #141a1d;
+                    editor := NodeEditor {
+                        width: parent.width;
+                        height: parent.height;
+                        links <=> root.links;
+                        background-color: #141a1d;
+                        grid-color: #283235;
+                        has-link-selection: true;
+                        for row in root.nodes: WorkflowNode {
+                            node-id: row.id;
+                            world-x: row.x * 1px;
+                            world-y: row.y * 1px;
+                            selected: row.selected;
+                            title: row.title;
+                            subtitle: row.subtitle;
+                            kind: row.kind;
+                            accent: row.accent;
+                            state: row.state;
+                            edit-requested(id) => { root.open-node-editor(id); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 300px;
+                background: #1b2225;
+                border-color: #303a3d;
+                border-width: 1px;
+                VerticalLayout {
+                    spacing: 0px;
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #1b2225;
+                        VerticalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                height: 34px;
+                                background: #1e272a;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    Text { text: "NODE SETTINGS"; color: #aebbb7; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+                                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                                    if root.editor-visible: Text {
+                                        text: "×";
+                                        color: #b7c3bf;
+                                        font-size: 16px;
+                                        vertical-alignment: center;
+                                        TouchArea { clicked => { root.close-node-editor(); } }
+                                    }
+                                    Rectangle { width: 10px; }
+                                }
+                            }
+                            if root.editor-visible: VerticalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 7px;
+                                Text { text: "TITLE"; color: #82938e; font-size: 9px; font-weight: 700; }
+                                LineEdit { text <=> root.edit-title; placeholder-text: "Node title"; }
+                                Text { text: "VALUES"; color: #82938e; font-size: 9px; font-weight: 700; }
+                                ListView {
+                                    vertical-stretch: 1;
+                                    for setting in root.edit-values: VerticalLayout {
+                                        height: 72px;
+                                        spacing: 3px;
+                                        Text { text: setting.name; color: #dce5e1; font-size: 10px; font-weight: 700; overflow: elide; }
+                                        Text { text: setting.description; color: #82938e; font-size: 9px; wrap: word-wrap; overflow: elide; }
+                                        if setting.kind == "boolean": CheckBox {
+                                            text: setting.value == "true" ? "On" : "Off";
+                                            checked: setting.value == "true";
+                                            toggled() => { root.setting-changed(setting.key, self.checked ? "true" : "false"); }
+                                        }
+                                        if setting.kind == "mode": ComboBox {
+                                            model: setting.options;
+                                            current-value: setting.value;
+                                            selected(value) => { root.setting-changed(setting.key, value); }
+                                        }
+                                        if setting.kind == "string" || setting.kind == "int" || setting.kind == "float": LineEdit {
+                                            text: setting.value;
+                                            placeholder-text: setting.name;
+                                            enabled: setting.key != "cron" || root.edit-kind == "StartCron";
+                                            edited(value) => { root.setting-changed(setting.key, value); }
+                                        }
+                                    }
+                                }
+                                Rectangle { vertical-stretch: 1; background: transparent; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Button {
+                                        text: "Save node";
+                                        primary: true;
+                                        clicked => {
+                                            root.save-node(root.editing-node-id, root.edit-title, root.edit-config, root.edit-enabled, root.edit-kind, root.edit-program, root.edit-args, root.edit-cwd);
+                                        }
+                                    }
+                                    Button { text: "Cancel"; clicked => { root.close-node-editor(); } }
+                                }
+                            }
+                            if !root.editor-visible: VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+                                Text { text: "No node selected"; color: #e0e7e4; font-size: 12px; font-weight: 700; }
+                                Text { text: "Select a node on the canvas, then choose Edit Selected."; color: #8d9d98; font-size: 10px; wrap: word-wrap; }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: #3a4548; }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #171e21;
+                        VerticalLayout {
+                            spacing: 0px;
+                            Rectangle {
+                                height: 34px;
+                                background: #1e272a;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    Text { text: "EXECUTION LOG"; color: #aebbb7; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+                                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                                    Text {
+                                        text: "CLEAR";
+                                        color: #9baaa5;
+                                        font-size: 9px;
+                                        vertical-alignment: center;
+                                        TouchArea { clicked => { root.clear-logs(); } }
+                                    }
+                                    Rectangle { width: 10px; }
+                                }
+                            }
+                            ListView {
+                                vertical-stretch: 1;
+                                for entry in root.logs: HorizontalLayout {
+                                    height: 28px;
+                                    spacing: 6px;
+                                    Text { width: 34px; text: entry.time; color: #71817c; font-size: 9px; overflow: elide; vertical-alignment: center; }
+                                    Text {
+                                        width: 42px;
+                                        text: entry.level;
+                                        color: entry.level == "ERROR" ? #e58b7e : (entry.level == "RUN" ? #e8bd6b : #82d6ad);
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    Text { horizontal-stretch: 1; text: entry.message; color: #bdc8c4; font-size: 9px; wrap: word-wrap; vertical-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 22px;
+            background: #20282b;
+            HorizontalLayout {
+                padding-left: 10px;
+                Text { text: root.status; color: #9aa8a4; font-size: 9px; vertical-alignment: center; overflow: elide; }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                Text { text: "LOCAL WORKFLOW"; color: #60716c; font-size: 8px; vertical-alignment: center; }
+                Rectangle { width: 10px; }
+            }
+        }
     }
 }

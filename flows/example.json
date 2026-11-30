@@ -7,8 +7,8 @@
       "id": "1",
       "kind": "Start",
       "position": {
-        "x": 80.0,
-        "y": 180.0
+        "x": 68.79999,
+        "y": 184.0
       },
       "config": {
         "cron": "*/20 * * * * *",
@@ -20,13 +20,13 @@
       "id": "2",
       "kind": "Command",
       "position": {
-        "x": 320.0,
-        "y": 180.0
+        "x": 313.59998,
+        "y": 53.600006
       },
       "config": {
         "args": [
           "/C",
-          "code"
+          "cmd"
         ],
         "program": "cmd"
       }
@@ -36,7 +36,7 @@
       "kind": "Delay",
       "position": {
         "x": 560.0,
-        "y": 180.0
+        "y": 129.6
       },
       "config": {
         "duration_ms": 1000
@@ -52,7 +52,7 @@
       "config": {
         "args": [
           "/IM",
-          "Code.exe",
+          "cmd.exe",
           "/T",
           "/F"
         ],

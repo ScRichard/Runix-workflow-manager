@@ -1,9 +1,7 @@
 
-
-# Rust build output
 /target/
 Cargo.lock
 
-# Editor and platform files
 .vs/
 *.pdb
+debug.log

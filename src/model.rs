@@ -1,84 +1,22 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+mod manager;
+mod node;
+mod nodes;
+pub mod value;
+mod workflow;
 
-pub const WORKFLOW_VERSION: u32 = 1;
-
-fn default_workflow_version() -> u32 {
-    WORKFLOW_VERSION
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Position {
-    pub x: f32,
-    pub y: f32,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "PascalCase")]
-pub enum NodeKind {
-    #[serde(alias = "ManualTrigger", alias = "CronTrigger")]
-    Start,
-    Command,
-    Delay,
-}
-
-fn default_duration_ms() -> u64 {
-    1000
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DelayConfig {
-    #[serde(default = "default_duration_ms")]
-    pub duration_ms: u64,
-}
-
-impl Default for DelayConfig {
-    fn default() -> Self {
-        Self {
-            duration_ms: default_duration_ms(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CommandConfig {
-    pub program: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Node {
-    pub id: String,
-    pub kind: NodeKind,
-    pub position: Position,
-    #[serde(default)]
-    pub config: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Edge {
-    pub from: String,
-    pub to: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Workflow {
-    pub id: String,
-    pub name: String,
-    #[serde(default = "default_workflow_version")]
-    pub version: u32,
-    #[serde(default)]
-    pub nodes: Vec<Node>,
-    #[serde(default)]
-    pub edges: Vec<Edge>,
-}
+pub use manager::NodeManager;
+pub use node::{
+    CommandConfig, DelayConfig, FlowNode, Node, NodeCategory, NodeDefinition, NodeKind,
+    NodeSetting, NodeValue, SettingValue, Trigger,
+};
+pub use nodes::{CommandNode, DelayNode, StartNode};
+pub use workflow::{Edge, Position, WORKFLOW_VERSION, Workflow};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+    use value::{FloatValue, Mode, ModeValue};
 
     #[test]
     fn workflow_round_trips_through_json() {
@@ -164,5 +102,82 @@ mod tests {
             serde_json::from_str::<CommandConfig>(&json).unwrap(),
             without_args
         );
+    }
+
+    #[test]
+    fn typed_setting_values_round_trip() {
+        let values = [
+            SettingValue::Boolean(value::BooleanValue::new(
+                "Enabled",
+                "Whether it is enabled",
+                true,
+            )),
+            SettingValue::String(value::StringValue::new(
+                "Text",
+                "A text value",
+                "text".to_string(),
+            )),
+            SettingValue::Int(value::IntValue::new("Count", "An integer value", 42)),
+            SettingValue::Float(FloatValue::new("Amount", "A floating-point value", 1.5)),
+            SettingValue::Mode(ModeValue::default()),
+        ];
+
+        for value in values {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(serde_json::from_str::<SettingValue>(&json).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn node_manager_searches_definitions_and_creates_defaults() {
+        let manager = NodeManager::default();
+        assert_eq!(manager.search("command").len(), 1);
+
+        let node = manager
+            .create_node("delay-1", NodeKind::Delay, Position { x: 10.0, y: 20.0 })
+            .unwrap();
+        assert_eq!(node.id, "delay-1");
+        assert_eq!(node.config["duration_ms"], 1000);
+
+        let values = manager
+            .find(NodeKind::Delay)
+            .unwrap()
+            .values_from_config(&node.config);
+        assert_eq!(values.len(), 1);
+        assert_eq!(
+            values[0].value,
+            SettingValue::Int(value::IntValue::new(
+                "Duration (ms)",
+                "How long this node waits before continuing",
+                1000,
+            ))
+        );
+    }
+
+    #[test]
+    fn node_definitions_use_trigger_and_flow_categories() {
+        fn assert_trigger<T: Trigger>(_: &T) {}
+        fn assert_flow<T: FlowNode>(_: &T) {}
+
+        let trigger = StartNode::default();
+        assert_trigger(&trigger);
+        assert_eq!(trigger.category(), NodeCategory::Trigger);
+        assert!(trigger.settings().iter().any(|setting| {
+            setting.key == "mode"
+                && setting.value
+                    == SettingValue::Mode(ModeValue {
+                        name: "Trigger mode".to_string(),
+                        description: "Choose manual execution or a CRON schedule".to_string(),
+                        value: Mode::Manual,
+                        options: vec![Mode::Manual, Mode::Cron],
+                    })
+        }));
+
+        let command = CommandNode::default();
+        let delay = DelayNode::default();
+        assert_flow(&command);
+        assert_flow(&delay);
+        assert_eq!(command.category(), NodeCategory::Flow);
+        assert_eq!(delay.kind(), NodeKind::Delay);
     }
 }

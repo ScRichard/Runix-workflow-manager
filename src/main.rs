@@ -1,5 +1,5 @@
 mod executor;
-mod model;
+pub mod model;
 mod scheduler;
 mod storage;
 
@@ -112,11 +112,141 @@ fn node_row(
     }
 }
 
+fn node_kind_from_key(kind: &str) -> Option<model::NodeKind> {
+    match kind {
+        "Start" | "StartManual" | "StartCron" => Some(model::NodeKind::Start),
+        "Command" => Some(model::NodeKind::Command),
+        "Delay" => Some(model::NodeKind::Delay),
+        _ => None,
+    }
+}
+
+fn catalog_rows(manager: &model::NodeManager, query: &str) -> Vec<CatalogRow> {
+    manager
+        .search(query)
+        .into_iter()
+        .map(|definition| {
+            let (kind, category, accent) = match definition.kind() {
+                model::NodeKind::Start => ("Start", "TRIGGER", Color::from_rgb_u8(106, 197, 232)),
+                model::NodeKind::Command => {
+                    ("Command", "FLOW NODE", Color::from_rgb_u8(115, 189, 115))
+                }
+                model::NodeKind::Delay => ("Delay", "FLOW NODE", Color::from_rgb_u8(217, 154, 89)),
+            };
+            CatalogRow {
+                kind: SharedString::from(kind),
+                name: SharedString::from(definition.name()),
+                description: SharedString::from(definition.description()),
+                category: SharedString::from(category),
+                accent,
+            }
+        })
+        .collect()
+}
+
+fn settings_for_node(manager: &model::NodeManager, row: &NodeRow) -> Vec<ValueRow> {
+    let Some(kind) = node_kind_from_key(row.kind_key.as_str()) else {
+        return Vec::new();
+    };
+    let config = match kind {
+        model::NodeKind::Start => serde_json::json!({
+            "enabled": row.enabled,
+            "mode": if row.kind_key.as_str() == "StartCron" { "Cron" } else { "Manual" },
+            "cron": row.config.as_str(),
+        }),
+        model::NodeKind::Command => serde_json::json!({
+            "program": row.program.as_str(),
+            "args": row.args.split_whitespace().collect::<Vec<_>>(),
+            "cwd": (!row.cwd.is_empty()).then_some(row.cwd.as_str()),
+        }),
+        model::NodeKind::Delay => serde_json::json!({
+            "duration_ms": row.config.parse::<u64>().unwrap_or(1000),
+        }),
+    };
+    manager
+        .values(kind, &config)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|setting| {
+            let (kind, value, description, options) = match setting.value {
+                model::SettingValue::Boolean(value) => (
+                    "boolean",
+                    value.value.to_string(),
+                    value.description,
+                    Vec::<SharedString>::new(),
+                ),
+                model::SettingValue::String(value) => (
+                    "string",
+                    value.value,
+                    value.description,
+                    Vec::<SharedString>::new(),
+                ),
+                model::SettingValue::Int(value) => (
+                    "int",
+                    value.value.to_string(),
+                    value.description,
+                    Vec::<SharedString>::new(),
+                ),
+                model::SettingValue::Float(value) => (
+                    "float",
+                    value.value.to_string(),
+                    value.description,
+                    Vec::<SharedString>::new(),
+                ),
+                model::SettingValue::Mode(value) => (
+                    "mode",
+                    match value.value {
+                        model::value::Mode::Manual => "Manual".to_string(),
+                        model::value::Mode::Cron => "Cron".to_string(),
+                    },
+                    value.description,
+                    value
+                        .options
+                        .into_iter()
+                        .map(|option| {
+                            SharedString::from(match option {
+                                model::value::Mode::Manual => "Manual",
+                                model::value::Mode::Cron => "Cron",
+                            })
+                        })
+                        .collect(),
+                ),
+            };
+            ValueRow {
+                key: SharedString::from(setting.key),
+                name: SharedString::from(setting.label),
+                description: SharedString::from(description),
+                kind: SharedString::from(kind),
+                value: SharedString::from(value),
+                options: Rc::new(VecModel::from(options)).into(),
+            }
+        })
+        .collect()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    let node_manager = Rc::new(model::NodeManager::new());
 
     let window = MainWindow::new()?;
     window.set_workflow_name(SharedString::from("Untitled Flow"));
+    let catalog = Rc::new(VecModel::<CatalogRow>::from(catalog_rows(
+        &node_manager,
+        "",
+    )));
+    let edit_values = Rc::new(VecModel::<ValueRow>::from(Vec::new()));
+    window.set_catalog(catalog.clone().into());
+    window.set_edit_values(edit_values.clone().into());
+    window.on_search_nodes({
+        let catalog = catalog.clone();
+        let node_manager = node_manager.clone();
+        move |query| {
+            catalog.clear();
+            for item in catalog_rows(&node_manager, query.as_str()) {
+                catalog.push(item);
+            }
+        }
+    });
 
     let nodes = Rc::new(VecModel::<NodeRow>::from(vec![
         node_row(
@@ -349,6 +479,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     window.on_open_node_editor({
         let nodes = nodes.clone();
+        let node_manager = node_manager.clone();
+        let edit_values = edit_values.clone();
         let window_handle = window.as_weak();
         move |node_id| {
             if let Some(window) = window_handle.upgrade() {
@@ -366,8 +498,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         window.set_edit_cwd(row.cwd.clone());
                         window.set_edit_kind(row.kind_key.clone());
                         window.set_edit_enabled(row.enabled);
+                        edit_values.clear();
+                        for value in settings_for_node(&node_manager, &row) {
+                            edit_values.push(value);
+                        }
+                        window.set_edit_values(edit_values.clone().into());
                         window.set_editor_visible(true);
                         window.set_editor_open(true);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    window.on_setting_changed({
+        let edit_values = edit_values.clone();
+        let window_handle = window.as_weak();
+        move |key, value| {
+            if let Some(window) = window_handle.upgrade() {
+                match key.as_str() {
+                    "enabled" => window.set_edit_enabled(value == "true"),
+                    "mode" if value == "Cron" => {
+                        window.set_edit_kind(SharedString::from("StartCron"));
+                        if window.get_edit_config().is_empty() {
+                            window.set_edit_config(SharedString::from("0 */5 * * * *"));
+                        }
+                    }
+                    "mode" => {
+                        window.set_edit_kind(SharedString::from("StartManual"));
+                        window.set_edit_config(SharedString::default());
+                    }
+                    "cron" | "duration_ms" => window.set_edit_config(value.clone()),
+                    "program" => window.set_edit_program(value.clone()),
+                    "args" => window.set_edit_args(value.clone()),
+                    "cwd" => window.set_edit_cwd(value.clone()),
+                    _ => {}
+                }
+                for index in 0..edit_values.row_count() {
+                    if let Some(mut setting) = edit_values.row_data(index)
+                        && setting.key == key
+                    {
+                        setting.value = value.clone();
+                        edit_values.set_row_data(index, setting);
                         break;
                     }
                 }
@@ -529,10 +702,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 "resolve-save" => {
+                    let existing_path = current_path.borrow().clone();
                     match save_current_flow(
                         &nodes,
                         &links,
-                        current_path.borrow().as_deref(),
+                        existing_path.as_deref(),
                         window.get_workflow_name().as_str(),
                     ) {
                         Ok(Some(saved_path)) => {
@@ -642,10 +816,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     window.set_status(SharedString::from("New flow created"));
                 }
                 "save" => {
+                    let existing_path = current_path.borrow().clone();
                     match save_current_flow(
                         &nodes,
                         &links,
-                        current_path.borrow().as_deref(),
+                        existing_path.as_deref(),
                         window.get_workflow_name().as_str(),
                     ) {
                         Ok(Some(saved_path)) => {
@@ -859,6 +1034,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let nodes = nodes.clone();
         let logs = logs.clone();
         let is_dirty = is_dirty.clone();
+        let node_manager = node_manager.clone();
         let window_handle = window.as_weak();
         move |kind| {
             if kind.as_str() == "Start"
@@ -884,52 +1060,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(0)
                 + 1;
             let offset = (nodes.row_count() as f32) * 28.0;
-            let (title, subtitle, kind_label, accent, kind_key, default_config) =
-                match kind.as_str() {
-                    "Start" => (
-                        "Start",
-                        "Manual start (enabled)",
-                        "TRIGGER",
-                        Color::from_rgb_u8(106, 197, 232),
-                        "StartManual",
-                        "",
-                    ),
-                    "Command" => (
-                        "System command",
-                        "Configure command",
-                        "COMMAND",
-                        Color::from_rgb_u8(115, 189, 115),
-                        "Command",
-                        "",
-                    ),
-                    "Delay" => (
-                        "Delay",
-                        "Wait for duration",
-                        "DELAY",
-                        Color::from_rgb_u8(217, 154, 89),
-                        "Delay",
-                        "1000",
-                    ),
-                    _ => (
-                        "Node",
-                        "Configure node",
-                        "NODE",
-                        Color::from_rgb_u8(160, 160, 160),
-                        "Delay",
-                        "1000",
-                    ),
-                };
+            let Some(node_kind) = node_kind_from_key(kind.as_str()) else {
+                return;
+            };
+            let position = model::Position {
+                x: 220.0 + offset,
+                y: 300.0 + offset / 3.0,
+            };
+            let Some(created) = node_manager.create_node(next_id.to_string(), node_kind, position)
+            else {
+                return;
+            };
+            let Some(definition) = node_manager.find(node_kind) else {
+                return;
+            };
+            let (title, subtitle, kind_label, accent, kind_key, default_config) = match node_kind {
+                model::NodeKind::Start => (
+                    "Start",
+                    "Manual start (enabled)".to_string(),
+                    "TRIGGER",
+                    Color::from_rgb_u8(106, 197, 232),
+                    "StartManual",
+                    String::new(),
+                ),
+                model::NodeKind::Command => (
+                    definition.name(),
+                    "Configure command".to_string(),
+                    "COMMAND",
+                    Color::from_rgb_u8(115, 189, 115),
+                    "Command",
+                    String::new(),
+                ),
+                model::NodeKind::Delay => (
+                    definition.name(),
+                    "Wait for duration".to_string(),
+                    "DELAY",
+                    Color::from_rgb_u8(217, 154, 89),
+                    "Delay",
+                    created
+                        .config
+                        .get("duration_ms")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1000)
+                        .to_string(),
+                ),
+            };
 
             nodes.push(node_row(
                 next_id,
-                220.0 + offset,
-                300.0 + offset / 3.0,
+                created.position.x,
+                created.position.y,
                 title,
-                subtitle,
+                &subtitle,
                 kind_label,
                 accent,
                 kind_key,
-                default_config,
+                &default_config,
             ));
             logs.push(LogRow {
                 time: SharedString::from("now"),
@@ -1084,10 +1270,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let window_handle = window.as_weak();
         move || {
             if let Some(window) = window_handle.upgrade() {
+                let existing_path = current_path.borrow().clone();
                 match save_current_flow(
                     &nodes,
                     &links,
-                    current_path.borrow().as_deref(),
+                    existing_path.as_deref(),
                     window.get_workflow_name().as_str(),
                 ) {
                     Ok(Some(saved_path)) => {
