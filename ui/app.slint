@@ -196,6 +196,9 @@ export component MainWindow inherits Window {
     in property <[LinkData]> links;
     in property <[LogRow]> logs;
     in-out property <string> status: "Ready";
+    in-out property <string> workflow-name: "Untitled Flow";
+    in-out property <bool> is-dirty: false;
+    in-out property <bool> unsaved-dialog-visible: false;
     in-out property <string> grid-commands;
     in-out property <bool> editor-visible: false;
     in-out property <int> editing-node-id: 0;
@@ -228,6 +231,13 @@ export component MainWindow inherits Window {
     callback open-selected-node();
     callback toggle-node-summary(int);
     callback menu-action(string);
+    callback metadata-changed(string);
+
+    changed workflow-name => {
+        root.is-dirty = true;
+        root.status = "Unsaved changes";
+        root.metadata-changed(root.workflow-name);
+    }
 
     public function focus-editor() { editor.focus(); }
 
@@ -240,24 +250,32 @@ export component MainWindow inherits Window {
 
     VerticalLayout {
         Rectangle {
-            height: 54px;
-            background: #24272d;
-
-            Button { x: 8px; y: 10px; text: "File"; clicked => { root.file-menu-open = !root.file-menu-open; root.settings-menu-open = false; root.help-menu-open = false; } }
-            Button { x: 66px; y: 10px; text: "Settings"; clicked => { root.settings-menu-open = !root.settings-menu-open; root.file-menu-open = false; root.help-menu-open = false; } }
-            Button { x: 142px; y: 10px; text: "Help"; clicked => { root.help-menu-open = !root.help-menu-open; root.file-menu-open = false; root.settings-menu-open = false; } }
-            Text { x: 218px; y: 13px; text: "RUNIX"; color: #ff5a5f; font-size: 20px; font-weight: 900; }
-            Text { x: 288px; y: 17px; text: "Workflow Manager"; color: #dfe3e8; font-size: 14px; }
-
-            Rectangle { x: 500px; y: 15px; width: 220px; height: 24px; border-radius: 12px; background: #1c1f24; Text { x: 10px; y: 4px; text: root.status; color: #aab1bb; font-size: 11px; } }
+            height: 58px;
+            background: #1d1d1d;
 
             HorizontalLayout {
-                alignment: end;
-                spacing: 8px;
-                padding-right: 12px;
-                padding-top: 10px;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 7px;
+                alignment: center;
 
-                Button { text: "Delete selected"; clicked => { root.delete-selected(); } }
+                Button { text: "File"; clicked => { root.file-menu-open = !root.file-menu-open; root.settings-menu-open = false; root.help-menu-open = false; } }
+                Button { text: "Settings"; clicked => { root.settings-menu-open = !root.settings-menu-open; root.file-menu-open = false; root.help-menu-open = false; } }
+                Button { text: "Help"; clicked => { root.help-menu-open = !root.help-menu-open; root.file-menu-open = false; root.settings-menu-open = false; } }
+                Text { text: "RUNIX"; color: #ff5a5f; font-size: 18px; font-weight: 900; }
+                Text { text: "Workflow"; color: #dfe3e8; font-size: 12px; }
+                LineEdit {
+                    width: 160px;
+                    text <=> root.workflow-name;
+                    placeholder-text: "Workflow name";
+                }
+                Text {
+                    text: root.is-dirty ? "● Unsaved" : "✓ Saved";
+                    color: root.is-dirty ? #edc46f : #80c896;
+                    font-size: 11px;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Delete"; clicked => { root.delete-selected(); } }
                 Button { text: "Save"; clicked => { root.save-workflow(); } }
                 Button { text: "Reload"; clicked => { root.reload-flows(); } }
                 Button { text: "Stop"; clicked => { root.stop-requested(); } }
@@ -269,14 +287,14 @@ export component MainWindow inherits Window {
             vertical-stretch: 1;
 
             Rectangle {
-                width: 230px;
-                background: #202329;
+                width: 210px;
+                background: #242424;
 
                 VerticalLayout {
-                    padding: 12px;
+                    padding: 14px;
                     spacing: 8px;
 
-                    Text { text: "NODE PALETTE"; color: #8e97a3; font-size: 10px; font-weight: 700; }
+                    Text { text: "FLOW NODES"; color: #a3a3a3; font-size: 10px; font-weight: 700; }
 
                     Text { text: "START"; color: #8e97a3; font-size: 10px; font-weight: 700; }
                     PaletteNode { title: "Start"; detail: "One start per flow"; accent: #6ac5e8; clicked => { root.add-node("Start"); } }
@@ -291,8 +309,8 @@ export component MainWindow inherits Window {
 
             editor := NodeEditor {
                 horizontal-stretch: 1;
-                background-color: #17191d;
-                grid-color: #30343a;
+                background-color: #2b2b2b;
+                grid-color: #3a3a3a;
                 grid-spacing: 24px;
                 links <=> root.links;
 
@@ -315,20 +333,20 @@ export component MainWindow inherits Window {
             }
 
             Rectangle {
-                width: 320px;
-                background: #202329;
+                width: 260px;
+                background: #242424;
 
                 VerticalLayout {
                     Rectangle {
                         height: 44px;
-                        background: #292d33;
-                        Text { x: 14px; y: 12px; text: "DEBUG"; color: #dfe3e8; font-size: 13px; font-weight: 700; }
+                        background: #1d1d1d;
+                        Text { x: 14px; y: 12px; text: "ACTIVITY"; color: #dfe3e8; font-size: 13px; font-weight: 700; }
                         Button { x: parent.width - 72px; y: 7px; width: 60px; height: 30px; text: "Clear"; clicked => { root.clear-logs(); } }
                     }
 
                     Rectangle {
                         vertical-stretch: 1;
-                        background: #1b1e23;
+                        background: #242424;
 
                         ScrollView {
                             width: parent.width;
@@ -341,9 +359,48 @@ export component MainWindow inherits Window {
                                 for log in root.logs: Rectangle {
                                     height: 44px;
                                     border-radius: 4px;
-                                    background: #24282e;
+                                    background: #2d2d2d;
                                     Text { x: 8px; y: 5px; text: log.time; color: #7f8792; font-size: 9px; }
                                     Text { x: 8px; y: 21px; text: log.level + "  " + log.message; color: log.level == "ERROR" ? #ef7d85 : log.level == "RUN" ? #73b7d8 : #cbd1d8; font-size: 11px; }
+                                }
+                            }
+
+                            if root.unsaved-dialog-visible : Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: root.width;
+                                height: root.height;
+                                z: 300;
+                                background: #000000b9;
+
+                                Rectangle {
+                                    x: (root.width - 440px) / 2;
+                                    y: (root.height - 190px) / 2;
+                                    width: 440px;
+                                    height: 190px;
+                                    border-radius: 8px;
+                                    background: #292d33;
+                                    border-width: 1px;
+                                    border-color: #59616c;
+
+                                    VerticalLayout {
+                                        padding: 20px;
+                                        spacing: 12px;
+                                        Text { text: "Unsaved workflow"; color: white; font-size: 18px; font-weight: 700; }
+                                        Text {
+                                            text: "Save changes to \"" + root.workflow-name + "\" before continuing?";
+                                            color: #cbd1d8;
+                                            font-size: 12px;
+                                        }
+                                        Rectangle { vertical-stretch: 1; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: end;
+                                            Button { text: "Cancel"; clicked => { root.menu-action("resolve-cancel"); } }
+                                            Button { text: "Discard"; clicked => { root.menu-action("resolve-discard"); } }
+                                            Button { text: "Save"; primary: true; clicked => { root.menu-action("resolve-save"); } }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -353,8 +410,8 @@ export component MainWindow inherits Window {
         }
 
         Rectangle {
-            height: 26px;
-            background: #24272d;
+            height: 28px;
+            background: #1d1d1d;
             Button {
                 x: 8px;
                 y: 1px;
@@ -368,14 +425,14 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            Text { x: 170px; y: 5px; text: "Example flow"; color: #8e97a3; font-size: 10px; }
+            Text { x: 170px; y: 5px; text: "Format v1 | " + root.workflow-name; color: #8e97a3; font-size: 10px; }
             Text { x: parent.width - 190px; y: 5px; text: "Nodes: " + root.nodes.length + "  |  Links: " + root.links.length; color: #8e97a3; font-size: 10px; }
         }
     }
 
     if root.file-menu-open : Rectangle {
         x: 8px;
-        y: 52px;
+        y: 58px;
         width: 180px;
         height: 174px;
         z: 120;
@@ -385,8 +442,8 @@ export component MainWindow inherits Window {
         VerticalLayout {
             padding: 8px;
             spacing: 4px;
-            Button { text: "Open config"; clicked => { root.menu-action("open"); root.file-menu-open = false; } }
-            Button { text: "Create"; clicked => { root.menu-action("create"); root.file-menu-open = false; } }
+            Button { text: "Open workflow..."; clicked => { root.menu-action("open"); root.file-menu-open = false; } }
+            Button { text: "New flow"; clicked => { root.menu-action("create"); root.file-menu-open = false; } }
             Button { text: "Save"; clicked => { root.menu-action("save"); root.file-menu-open = false; } }
             Button { text: "Information"; clicked => { root.menu-action("information"); root.file-menu-open = false; } }
         }
@@ -394,7 +451,7 @@ export component MainWindow inherits Window {
 
     if root.settings-menu-open : Rectangle {
         x: 66px;
-        y: 52px;
+        y: 58px;
         width: 180px;
         height: 72px;
         z: 120;
@@ -410,7 +467,7 @@ export component MainWindow inherits Window {
 
     if root.help-menu-open : Rectangle {
         x: 142px;
-        y: 52px;
+        y: 58px;
         width: 180px;
         height: 112px;
         z: 120;
@@ -466,6 +523,7 @@ export component MainWindow inherits Window {
                             root.edit-config = "0 */5 * * * *";
                         }
                     }
+
                 }
             }
             if root.edit-kind == "StartCron" : LineEdit {

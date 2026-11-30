@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const WORKFLOW_VERSION: u32 = 1;
+
+fn default_workflow_version() -> u32 {
+    WORKFLOW_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Position {
     pub x: f32,
@@ -62,6 +68,8 @@ pub struct Edge {
 pub struct Workflow {
     pub id: String,
     pub name: String,
+    #[serde(default = "default_workflow_version")]
+    pub version: u32,
     #[serde(default)]
     pub nodes: Vec<Node>,
     #[serde(default)]
@@ -77,6 +85,7 @@ mod tests {
         let workflow = Workflow {
             id: "example".to_string(),
             name: "Example flow".to_string(),
+            version: WORKFLOW_VERSION,
             nodes: vec![Node {
                 id: "trigger".to_string(),
                 kind: NodeKind::Start,
@@ -98,6 +107,14 @@ mod tests {
             let restored: NodeKind = serde_json::from_str(&json).unwrap();
             assert_eq!(kind, restored);
         }
+    }
+
+    #[test]
+    fn old_workflows_default_to_version_one() {
+        let workflow: Workflow =
+            serde_json::from_str(r#"{"id":"old","name":"Old flow","nodes":[],"edges":[]}"#)
+                .unwrap();
+        assert_eq!(workflow.version, WORKFLOW_VERSION);
     }
 
     #[test]

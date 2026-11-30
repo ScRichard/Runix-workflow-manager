@@ -17,6 +17,14 @@ pub enum StorageError {
         #[source]
         source: serde_json::Error,
     },
+    #[error(
+        "unsupported workflow version {version} in {path}; this app supports version {supported}"
+    )]
+    UnsupportedVersion {
+        path: PathBuf,
+        version: u32,
+        supported: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,10 +39,18 @@ pub fn load_workflow(path: impl AsRef<Path>) -> Result<Workflow, StorageError> {
         path: path.to_path_buf(),
         source,
     })?;
-    serde_json::from_str(&json).map_err(|source| StorageError::Json {
+    let workflow: Workflow = serde_json::from_str(&json).map_err(|source| StorageError::Json {
         path: path.to_path_buf(),
         source,
-    })
+    })?;
+    if workflow.version != crate::model::WORKFLOW_VERSION {
+        return Err(StorageError::UnsupportedVersion {
+            path: path.to_path_buf(),
+            version: workflow.version,
+            supported: crate::model::WORKFLOW_VERSION,
+        });
+    }
+    Ok(workflow)
 }
 
 pub fn save_workflow(path: impl AsRef<Path>, workflow: &Workflow) -> Result<(), StorageError> {
@@ -100,6 +116,7 @@ mod tests {
         let workflow = Workflow {
             id: "test".to_string(),
             name: "Test".to_string(),
+            version: crate::model::WORKFLOW_VERSION,
             nodes: vec![Node {
                 id: "hello".to_string(),
                 kind: NodeKind::Command,
@@ -119,6 +136,7 @@ mod tests {
         let valid = Workflow {
             id: "valid".to_string(),
             name: "Valid".to_string(),
+            version: crate::model::WORKFLOW_VERSION,
             nodes: Vec::new(),
             edges: Vec::new(),
         };
@@ -130,5 +148,21 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].workflow, valid);
         assert_eq!(loaded[0].path.file_name().unwrap(), "valid.json");
+    }
+
+    #[test]
+    fn load_rejects_an_unsupported_workflow_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("future.json");
+        fs::write(
+            &path,
+            r#"{"id":"future","name":"Future","version":2,"nodes":[],"edges":[]}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            load_workflow(&path),
+            Err(StorageError::UnsupportedVersion { version: 2, .. })
+        ));
     }
 }

@@ -345,6 +345,7 @@ mod tests {
         let workflow = Workflow {
             id: "test".to_string(),
             name: "Test".to_string(),
+            version: crate::model::WORKFLOW_VERSION,
             nodes: vec![
                 node("start", NodeKind::Start, json!({})),
                 node("command", NodeKind::Command, command_config(program, &args)),
@@ -381,6 +382,7 @@ mod tests {
         let workflow = Workflow {
             id: "test".to_string(),
             name: "Test".to_string(),
+            version: crate::model::WORKFLOW_VERSION,
             nodes: vec![
                 node("start", NodeKind::Start, json!({ "enabled": true })),
                 node("delay", NodeKind::Delay, json!({ "duration_ms": 0 })),

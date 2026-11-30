@@ -1,6 +1,7 @@
 {
-  "id": "example",
-  "name": "Example flow",
+  "id": "vscode-cycle",
+  "name": "VS Code cycle",
+  "version": 1,
   "nodes": [
     {
       "id": "1",
@@ -10,23 +11,52 @@
         "y": 180.0
       },
       "config": {
-        "cron": "",
+        "cron": "*/20 * * * * *",
         "enabled": true,
-        "mode": "Manual"
+        "mode": "Cron"
       }
     },
     {
       "id": "2",
       "kind": "Command",
       "position": {
-        "x": 358.0,
-        "y": 187.33334
+        "x": 320.0,
+        "y": 180.0
       },
       "config": {
         "args": [
-          "test"
+          "/C",
+          "code"
         ],
-        "program": "mkdir"
+        "program": "cmd"
+      }
+    },
+    {
+      "id": "3",
+      "kind": "Delay",
+      "position": {
+        "x": 560.0,
+        "y": 180.0
+      },
+      "config": {
+        "duration_ms": 1000
+      }
+    },
+    {
+      "id": "4",
+      "kind": "Command",
+      "position": {
+        "x": 800.0,
+        "y": 180.0
+      },
+      "config": {
+        "args": [
+          "/IM",
+          "Code.exe",
+          "/T",
+          "/F"
+        ],
+        "program": "taskkill"
       }
     }
   ],
@@ -34,6 +64,14 @@
     {
       "from": "1",
       "to": "2"
+    },
+    {
+      "from": "2",
+      "to": "3"
+    },
+    {
+      "from": "3",
+      "to": "4"
     }
   ]
 }

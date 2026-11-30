@@ -19,6 +19,9 @@ It is deliberately **not** a server, not multi-user, and not distributed. It is 
 - **Node types** — Start, system Command, and Delay.
 - **Live execution state** — nodes light up as they run, succeed, or fail.
 - **JSON persistence** — flows are loaded from and saved as human-readable `.json` files in `flows/`.
+- **Named, versioned flows** — the workflow name is editable, format versions are detected on load, and older files without a version are treated as version 1.
+- **CRON scheduling** — enabled CRON Start nodes trigger their flow while Runix is open; manual flows still run when you press Run.
+- **Safe flow switching** — Open uses a JSON-only file picker, and Open/New/Reload ask what to do with unsaved changes.
 - **Sequential execution** — one background worker keeps the UI responsive while a flow runs.
 - **Run controls** — run or stop the selected flow and reload saved flows without restarting.
 - **Node editor** — right-click a node to edit it in the bottom panel; use its ALT badge to show its execution summary.
@@ -30,7 +33,7 @@ These are out of scope by design, not by omission:
 - No web server, no browser UI, no remote access.
 - No database (SQLite or otherwise). JSON files are the store.
 - No concurrent workflow execution. Runs are sequential.
-- No background daemon. CRON configuration is stored with the flow; automatic scheduled execution is not yet wired.
+- No background daemon. CRON triggers run only while the desktop app is open.
 
 ---
 
@@ -89,12 +92,13 @@ Single crate, single binary. No workspace.
 
 ## Workflow file format
 
-Each workflow is one JSON file under `flows/`. The schema is owned by `src/model.rs`; this section documents it as a contract.
+Each workflow is one JSON file. The Open picker accepts JSON files only. The schema is owned by `src/model.rs`; this section documents it as a contract.
 
 ```json
 {
   "id": "example",
   "name": "Example flow",
+  "version": 1,
   "nodes": [
     {
       "id": "start",
@@ -135,13 +139,15 @@ Command-node editor arguments are space-separated; quoting/grouping arguments co
 
 On Windows, `mkdir <directory>` (or `md <directory>`) is handled as directory creation because it is a shell builtin, not a standalone executable. Other commands are launched directly as programs; use `cmd` with `/C` in Args for other Windows shell builtins.
 
-On startup, Runix scans `flows/*.json`; invalid files are reported to stderr and skipped. Reload re-scans the directory and refreshes the current flow from disk. Saving an existing flow writes back to its source file; a new untitled flow is saved as `flows/new-flow.json`.
+On startup, Runix scans `flows/*.json`; invalid files are reported to stderr and skipped. A missing `version` field means version 1; unsupported format versions are rejected with an error. An enabled Start node in CRON mode schedules the flow while Runix is open. The Run button executes the active flow immediately; CRON can also trigger it on schedule. The example flow uses `*/20 * * * * *` to run every 20 seconds.
+
+Open uses a native file picker restricted to `.json` files. New flows start with a single Start node; Save prompts for a JSON destination and uses the workflow name as the suggested filename. Open, New, and Reload show a Save/Discard/Cancel prompt when the current flow has unsaved edits.
 
 ---
 
 ## CRON configuration
 
-CRON expressions can be configured on the Start node and are saved with the flow. Automatic schedule execution is not yet wired. Runix is a local desktop tool, not a daemon.
+CRON expressions can be configured on the Start node and are saved with the flow. Scheduled CRON runs fire only while the app is running. Runix is a local desktop tool, not a daemon.
 
 ---
 

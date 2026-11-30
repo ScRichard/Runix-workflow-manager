@@ -17,6 +17,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::Duration,
 };
 
 slint::include_modules!();
@@ -112,10 +113,10 @@ fn node_row(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut scheduler = scheduler::Scheduler::new();
-    scheduler.tick();
+    let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
 
     let window = MainWindow::new()?;
+    window.set_workflow_name(SharedString::from("Untitled Flow"));
 
     let nodes = Rc::new(VecModel::<NodeRow>::from(vec![
         node_row(
@@ -182,6 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let discovered = storage::scan_workflows("flows")?;
     if let Some(loaded) = discovered.into_iter().next() {
         let (loaded_nodes, loaded_links) = load_designer_workflow(&loaded.path)?;
+        let workflow = storage::load_workflow(&loaded.path)?;
         nodes.clear();
         for row in loaded_nodes {
             nodes.push(row);
@@ -190,6 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for link in loaded_links {
             links.push(link);
         }
+        window.set_workflow_name(SharedString::from(workflow.name));
         *current_path.borrow_mut() = Some(loaded.path);
     }
 
@@ -209,14 +212,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.set_nodes(nodes.clone().into());
     window.set_links(links.clone().into());
     window.set_logs(logs.clone().into());
+    window.set_is_dirty(false);
+    if let Err(error) = refresh_cron_schedule(&scheduler, &nodes, window.as_weak()) {
+        logs.push(LogRow {
+            time: SharedString::from("now"),
+            level: SharedString::from("ERROR"),
+            message: SharedString::from(format!("CRON schedule error: {error}")),
+        });
+        window.set_status(SharedString::from(format!("CRON schedule error: {error}")));
+    }
 
+    let is_dirty = Rc::new(Cell::new(false));
     let setup = NodeEditorSetup::new({
         let nodes = nodes.clone();
-        move |node_id, dx, dy| GraphLogic::commit_drag(&nodes, node_id, dx, dy)
+        let is_dirty = is_dirty.clone();
+        let window_handle = window.as_weak();
+        move |node_id, dx, dy| {
+            GraphLogic::commit_drag(&nodes, node_id, dx, dy);
+            is_dirty.set(true);
+            if let Some(window) = window_handle.upgrade() {
+                window.set_is_dirty(true);
+                window.set_status(SharedString::from("Unsaved changes"));
+            }
+        }
     });
 
     wire_node_editor!(window, setup);
     wire_selection!(window, setup, nodes, links);
+
+    window.on_metadata_changed({
+        let is_dirty = is_dirty.clone();
+        let window_handle = window.as_weak();
+        move |_| {
+            is_dirty.set(true);
+            if let Some(window) = window_handle.upgrade() {
+                window.set_is_dirty(true);
+                window.set_status(SharedString::from("Unsaved changes"));
+            }
+        }
+    });
 
     let (run_sender, run_receiver) = mpsc::channel::<RunRequest>();
     let worker_window = window.as_weak();
@@ -353,6 +387,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     window.on_save_node({
         let nodes = nodes.clone();
+        let is_dirty = is_dirty.clone();
+        let scheduler = scheduler.clone();
+        let logs = logs.clone();
         let window_handle = window.as_weak();
         move |node_id, title, config, enabled, editor_kind, program, args, cwd| {
             for index in 0..nodes.row_count() {
@@ -404,8 +441,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
             }
+            is_dirty.set(true);
             if let Some(window) = window_handle.upgrade() {
-                window.set_status(SharedString::from("Unsaved changes"));
+                let schedule_error =
+                    refresh_cron_schedule(&scheduler, &nodes, window.as_weak()).err();
+                window.set_is_dirty(true);
+                if let Some(error) = schedule_error {
+                    logs.push(LogRow {
+                        time: SharedString::from("now"),
+                        level: SharedString::from("ERROR"),
+                        message: SharedString::from(format!("CRON schedule error: {error}")),
+                    });
+                    window.set_status(SharedString::from(format!("CRON schedule error: {error}")));
+                } else {
+                    window.set_status(SharedString::from("Unsaved changes"));
+                }
                 window.set_editor_visible(false);
                 window.set_editor_open(false);
             }
@@ -443,39 +493,133 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let pending_action = Rc::new(RefCell::new(None::<String>));
     window.on_menu_action({
         let nodes = nodes.clone();
         let links = links.clone();
         let logs = logs.clone();
         let current_path = current_path.clone();
+        let is_dirty = is_dirty.clone();
+        let pending_action = pending_action.clone();
+        let scheduler = scheduler.clone();
         let window_handle = window.as_weak();
         move |action| {
             let Some(window) = window_handle.upgrade() else {
                 return;
             };
+            if (action == "open" || action == "create" || action == "reload") && is_dirty.get() {
+                *pending_action.borrow_mut() = Some(action.to_string());
+                window.set_unsaved_dialog_visible(true);
+                window.set_status(SharedString::from("Unsaved changes"));
+                return;
+            }
             match action.as_str() {
-                "open" => match load_first_flow() {
-                    Ok((path, loaded_nodes, loaded_links)) => {
-                        nodes.clear();
-                        for row in loaded_nodes {
-                            nodes.push(row);
-                        }
-                        links.clear();
-                        for link in loaded_links {
-                            links.push(link);
-                        }
-                        *current_path.borrow_mut() = Some(path);
-                        window.set_status(SharedString::from("Config opened"));
+                "resolve-cancel" => {
+                    *pending_action.borrow_mut() = None;
+                    window.set_unsaved_dialog_visible(false);
+                    return;
+                }
+                "resolve-discard" => {
+                    is_dirty.set(false);
+                    window.set_is_dirty(false);
+                    window.set_unsaved_dialog_visible(false);
+                    if let Some(next_action) = pending_action.borrow_mut().take() {
+                        window.invoke_menu_action(SharedString::from(next_action));
                     }
-                    Err(error) => {
-                        window.set_status(SharedString::from(format!("Open failed: {error}")));
-                        logs.push(LogRow {
-                            time: SharedString::from("now"),
-                            level: SharedString::from("ERROR"),
-                            message: SharedString::from(format!("Could not open config: {error}")),
-                        });
+                    return;
+                }
+                "resolve-save" => {
+                    match save_current_flow(
+                        &nodes,
+                        &links,
+                        current_path.borrow().as_deref(),
+                        window.get_workflow_name().as_str(),
+                    ) {
+                        Ok(Some(saved_path)) => {
+                            *current_path.borrow_mut() = Some(saved_path);
+                            is_dirty.set(false);
+                            window.set_is_dirty(false);
+                            window.set_unsaved_dialog_visible(false);
+                            if let Some(next_action) = pending_action.borrow_mut().take() {
+                                window.invoke_menu_action(SharedString::from(next_action));
+                            }
+                        }
+                        Ok(None) => {
+                            window.set_status(SharedString::from("Save cancelled"));
+                        }
+                        Err(error) => {
+                            window.set_status(SharedString::from(format!("Save failed: {error}")));
+                            logs.push(LogRow {
+                                time: SharedString::from("now"),
+                                level: SharedString::from("ERROR"),
+                                message: SharedString::from(format!(
+                                    "Could not save flow: {error}"
+                                )),
+                            });
+                        }
                     }
-                },
+                    return;
+                }
+                _ => {}
+            }
+            match action.as_str() {
+                "open" => {
+                    if let Some(path) = pick_workflow_file() {
+                        match load_designer_workflow(&path) {
+                            Ok((loaded_nodes, loaded_links)) => {
+                                match storage::load_workflow(&path) {
+                                    Ok(workflow) => {
+                                        nodes.clear();
+                                        for row in loaded_nodes {
+                                            nodes.push(row);
+                                        }
+                                        links.clear();
+                                        for link in loaded_links {
+                                            links.push(link);
+                                        }
+                                        *current_path.borrow_mut() = Some(path.clone());
+                                        window.set_workflow_name(SharedString::from(workflow.name));
+                                        is_dirty.set(false);
+                                        window.set_is_dirty(false);
+                                        match refresh_cron_schedule(
+                                            &scheduler,
+                                            &nodes,
+                                            window.as_weak(),
+                                        ) {
+                                            Ok(()) => {
+                                                window.set_status(SharedString::from(format!(
+                                                    "Opened {} (format v{})",
+                                                    path.file_name()
+                                                        .and_then(|name| name.to_str())
+                                                        .unwrap_or("workflow.json"),
+                                                    workflow.version
+                                                )))
+                                            }
+                                            Err(error) => {
+                                                logs.push(LogRow {
+                                                    time: SharedString::from("now"),
+                                                    level: SharedString::from("ERROR"),
+                                                    message: SharedString::from(format!(
+                                                        "CRON schedule error: {error}"
+                                                    )),
+                                                });
+                                                window.set_status(SharedString::from(format!(
+                                                    "CRON schedule error: {error}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        report_open_error(&window, &logs, error.to_string());
+                                    }
+                                }
+                            }
+                            Err(error) => report_open_error(&window, &logs, error),
+                        }
+                    } else {
+                        window.set_status(SharedString::from("Open cancelled"));
+                    }
+                }
                 "create" => {
                     nodes.clear();
                     links.clear();
@@ -491,18 +635,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "StartManual",
                         "",
                     ));
+                    window.set_workflow_name(SharedString::from("Untitled Flow"));
+                    scheduler.borrow_mut().clear();
+                    is_dirty.set(true);
+                    window.set_is_dirty(true);
                     window.set_status(SharedString::from("New flow created"));
                 }
                 "save" => {
-                    let path = current_path
-                        .borrow()
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("flows/new-flow.json"));
-                    match save_designer_workflow(&nodes, &links, &path) {
-                        Ok(saved_path) => {
+                    match save_current_flow(
+                        &nodes,
+                        &links,
+                        current_path.borrow().as_deref(),
+                        window.get_workflow_name().as_str(),
+                    ) {
+                        Ok(Some(saved_path)) => {
                             *current_path.borrow_mut() = Some(saved_path);
+                            is_dirty.set(false);
+                            window.set_is_dirty(false);
                             window.set_status(SharedString::from("Flow saved"));
                         }
+                        Ok(None) => window.set_status(SharedString::from("Save cancelled")),
                         Err(error) => {
                             window.set_status(SharedString::from(format!("Save failed: {error}")));
                             logs.push(LogRow {
@@ -514,6 +666,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             });
                         }
                     }
+                }
+                "reload" => {
+                    window.invoke_reload_flows();
                 }
                 "information" => {
                     window.set_status(SharedString::from(
@@ -547,8 +702,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let links = links.clone();
         let logs = logs.clone();
         let current_path = current_path.clone();
+        let is_dirty = is_dirty.clone();
+        let pending_action = pending_action.clone();
+        let scheduler = scheduler.clone();
         let window_handle = window.as_weak();
         move || {
+            if is_dirty.get() {
+                *pending_action.borrow_mut() = Some("reload".to_string());
+                if let Some(window) = window_handle.upgrade() {
+                    window.set_unsaved_dialog_visible(true);
+                }
+                return;
+            }
             let result = storage::scan_workflows("flows")
                 .map_err(|error| error.to_string())
                 .and_then(|items| {
@@ -561,12 +726,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .and_then(|path| items.iter().find(|item| item.path == *path))
                         .or_else(|| items.first())
                         .expect("items checked as non-empty");
-                    load_designer_workflow(&selected.path).map(|(loaded_nodes, loaded_links)| {
-                        (selected.path.clone(), loaded_nodes, loaded_links)
-                    })
+                    load_designer_workflow(&selected.path).and_then(
+                        |(loaded_nodes, loaded_links)| {
+                            storage::load_workflow(&selected.path)
+                                .map(|workflow| {
+                                    (selected.path.clone(), loaded_nodes, loaded_links, workflow)
+                                })
+                                .map_err(|error| error.to_string())
+                        },
+                    )
                 });
             match result {
-                Ok((path, loaded_nodes, loaded_links)) => {
+                Ok((path, loaded_nodes, loaded_links, workflow)) => {
                     nodes.clear();
                     for row in loaded_nodes {
                         nodes.push(row);
@@ -576,8 +747,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         links.push(link);
                     }
                     *current_path.borrow_mut() = Some(path);
+                    let schedule_error = if let Some(window) = window_handle.upgrade() {
+                        window.set_workflow_name(SharedString::from(workflow.name));
+                        refresh_cron_schedule(&scheduler, &nodes, window.as_weak()).err()
+                    } else {
+                        None
+                    };
+                    if let Some(error) = schedule_error.as_ref() {
+                        logs.push(LogRow {
+                            time: SharedString::from("now"),
+                            level: SharedString::from("ERROR"),
+                            message: SharedString::from(format!("CRON schedule error: {error}")),
+                        });
+                        if let Some(window) = window_handle.upgrade() {
+                            window.set_status(SharedString::from(format!(
+                                "CRON schedule error: {error}"
+                            )));
+                        }
+                    }
+                    is_dirty.set(false);
                     if let Some(window) = window_handle.upgrade() {
-                        window.set_status(SharedString::from("Flows reloaded"));
+                        window.set_is_dirty(false);
+                        if schedule_error.is_none() {
+                            window.set_status(SharedString::from("Flows reloaded"));
+                        }
                     }
                 }
                 Err(error) => {
@@ -598,6 +791,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let nodes = nodes.clone();
         let links = links.clone();
         let logs = logs.clone();
+        let is_dirty = is_dirty.clone();
         let window_handle = window.as_weak();
         move |start_pin, end_pin| {
             let Some((start_output, end_input)) = normalize_link_pins(start_pin, end_pin) else {
@@ -653,6 +847,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     message: SharedString::from("Flow connection added"),
                 });
                 if let Some(window) = window_handle.upgrade() {
+                    is_dirty.set(true);
+                    window.set_is_dirty(true);
                     window.set_status(SharedString::from("Unsaved changes"));
                 }
             }
@@ -662,6 +858,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.on_add_node({
         let nodes = nodes.clone();
         let logs = logs.clone();
+        let is_dirty = is_dirty.clone();
         let window_handle = window.as_weak();
         move |kind| {
             if kind.as_str() == "Start"
@@ -741,6 +938,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
 
             if let Some(window) = window_handle.upgrade() {
+                is_dirty.set(true);
+                window.set_is_dirty(true);
                 window.set_status(SharedString::from("Unsaved changes"));
             }
         }
@@ -750,6 +949,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let nodes = nodes.clone();
         let links = links.clone();
         let logs = logs.clone();
+        let is_dirty = is_dirty.clone();
         let window_handle = window.as_weak();
         move |node_id| {
             if let Some(row) = (0..nodes.row_count())
@@ -801,6 +1001,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.set_editor_visible(false);
                 window.set_editor_open(false);
                 window.set_editing_node_id(0);
+                is_dirty.set(true);
+                window.set_is_dirty(true);
                 window.set_status(SharedString::from("Unsaved changes"));
             }
             logs.push(LogRow {
@@ -814,9 +1016,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.on_delete_selected({
         let nodes = nodes.clone();
         let links = links.clone();
+        let is_dirty = is_dirty.clone();
         let window_handle = window.as_weak();
         move || {
             let mut deleted_ids = Vec::new();
+            let previous_link_count = links.row_count();
             for index in (0..nodes.row_count()).rev() {
                 if nodes
                     .row_data(index)
@@ -847,6 +1051,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if let Some(window) = window_handle.upgrade() {
+                let changed = !deleted_ids.is_empty() || links.row_count() != previous_link_count;
                 for id in deleted_ids {
                     window
                         .global::<NodeEditorInternalCallbacks>()
@@ -855,7 +1060,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.set_editor_visible(false);
                 window.set_editor_open(false);
                 window.set_editing_node_id(0);
-                window.set_status(SharedString::from("Unsaved changes"));
+                if changed {
+                    is_dirty.set(true);
+                    window.set_is_dirty(true);
+                }
+                if changed {
+                    window.set_status(SharedString::from("Unsaved changes"));
+                }
             }
         }
     });
@@ -869,21 +1080,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let nodes = nodes.clone();
         let links = links.clone();
         let current_path = current_path.clone();
+        let is_dirty = is_dirty.clone();
         let window_handle = window.as_weak();
         move || {
-            let path = current_path
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("flows/new-flow.json"));
-            match save_designer_workflow(&nodes, &links, &path) {
-                Ok(saved_path) => {
-                    *current_path.borrow_mut() = Some(saved_path);
-                    if let Some(window) = window_handle.upgrade() {
+            if let Some(window) = window_handle.upgrade() {
+                match save_current_flow(
+                    &nodes,
+                    &links,
+                    current_path.borrow().as_deref(),
+                    window.get_workflow_name().as_str(),
+                ) {
+                    Ok(Some(saved_path)) => {
+                        *current_path.borrow_mut() = Some(saved_path);
+                        is_dirty.set(false);
+                        window.set_is_dirty(false);
                         window.set_status(SharedString::from("Saved"));
                     }
-                }
-                Err(error) => {
-                    if let Some(window) = window_handle.upgrade() {
+                    Ok(None) => window.set_status(SharedString::from("Save cancelled")),
+                    Err(error) => {
                         window.set_status(SharedString::from(format!("Save failed: {error}")));
                     }
                 }
@@ -910,7 +1124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .borrow()
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("flows/new-flow.json"));
-            let (id, name) = match workflow_identity(&path) {
+            let (id, _) = match workflow_identity(&path) {
                 Ok(identity) => identity,
                 Err(error) => {
                     if let Some(window) = window_handle.upgrade() {
@@ -919,7 +1133,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
             };
-            let workflow = match build_designer_workflow(&nodes, &links, &id, &name) {
+            let name = window_handle
+                .upgrade()
+                .map(|window| window.get_workflow_name())
+                .unwrap_or_default();
+            let workflow = match build_designer_workflow(&nodes, &links, &id, name.as_str()) {
                 Ok(workflow) => workflow,
                 Err(error) => {
                     logs.push(LogRow {
@@ -1044,20 +1262,115 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let cron_timer = slint::Timer::default();
+    cron_timer.start(slint::TimerMode::Repeated, Duration::from_millis(500), {
+        let scheduler = scheduler.clone();
+        move || scheduler.borrow_mut().tick()
+    });
+
     window.run()?;
     Ok(())
+}
+
+fn refresh_cron_schedule(
+    scheduler: &Rc<RefCell<scheduler::Scheduler>>,
+    nodes: &Rc<VecModel<NodeRow>>,
+    window: slint::Weak<MainWindow>,
+) -> Result<(), String> {
+    let cron_expression = (0..nodes.row_count())
+        .filter_map(|index| nodes.row_data(index))
+        .find(|row| row.kind_key.as_str() == "StartCron")
+        .filter(|row| row.enabled)
+        .map(|row| row.config.to_string());
+
+    scheduler
+        .borrow_mut()
+        .set_cron(cron_expression.as_deref(), move || {
+            if let Some(window) = window.upgrade() {
+                window.invoke_run_selected();
+            }
+        })
 }
 
 fn save_designer_workflow(
     nodes: &Rc<VecModel<NodeRow>>,
     links: &Rc<VecModel<LinkData>>,
     path: &Path,
+    name: &str,
 ) -> Result<PathBuf, String> {
-    let (id, name) = workflow_identity(path)?;
-    let workflow = build_designer_workflow(nodes, links, &id, &name)?;
+    let (id, _) = workflow_identity(path)?;
+    let workflow = build_designer_workflow(nodes, links, &id, name)?;
     validate_flow_edges(&workflow)?;
     storage::save_workflow(path, &workflow).map_err(|error| error.to_string())?;
     Ok(path.to_path_buf())
+}
+
+fn save_current_flow(
+    nodes: &Rc<VecModel<NodeRow>>,
+    links: &Rc<VecModel<LinkData>>,
+    current_path: Option<&Path>,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("workflow name must not be empty".to_string());
+    }
+    let path = match current_path {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let suggested_name = format!("{}.json", workflow_file_stem(name));
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter("Runix workflows", &["json"])
+                .set_directory("flows")
+                .set_file_name(&suggested_name)
+                .save_file()
+            else {
+                return Ok(None);
+            };
+            path
+        }
+    };
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    {
+        return Err("workflow files must use the .json extension".to_string());
+    }
+    save_designer_workflow(nodes, links, &path, name).map(Some)
+}
+
+fn pick_workflow_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("Runix workflows", &["json"])
+        .set_directory("flows")
+        .pick_file()
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        })
+}
+
+fn workflow_file_stem(name: &str) -> String {
+    let mut stem = String::new();
+    let mut separator = false;
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() {
+            if separator && !stem.is_empty() {
+                stem.push('-');
+            }
+            stem.push(character.to_ascii_lowercase());
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    if stem.is_empty() {
+        "untitled-flow".to_string()
+    } else {
+        stem
+    }
 }
 
 fn workflow_identity(path: &Path) -> Result<(String, String), String> {
@@ -1164,6 +1477,7 @@ fn build_designer_workflow(
     let workflow = model::Workflow {
         id: id.to_string(),
         name: name.to_string(),
+        version: model::WORKFLOW_VERSION,
         nodes: workflow_nodes,
         edges,
     };
@@ -1172,14 +1486,13 @@ fn build_designer_workflow(
     Ok(workflow)
 }
 
-fn load_first_flow() -> Result<(PathBuf, Vec<NodeRow>, Vec<LinkData>), String> {
-    let mut flows = storage::scan_workflows("flows").map_err(|error| error.to_string())?;
-    let loaded = flows
-        .drain(..)
-        .next()
-        .ok_or_else(|| "no valid workflow JSON files found in flows/".to_string())?;
-    let (nodes, links) = load_designer_workflow(&loaded.path)?;
-    Ok((loaded.path, nodes, links))
+fn report_open_error(window: &MainWindow, logs: &VecModel<LogRow>, error: String) {
+    window.set_status(SharedString::from(format!("Open failed: {error}")));
+    logs.push(LogRow {
+        time: SharedString::from("now"),
+        level: SharedString::from("ERROR"),
+        message: SharedString::from(format!("Could not open workflow: {error}")),
+    });
 }
 
 fn load_designer_workflow(path: impl AsRef<Path>) -> Result<(Vec<NodeRow>, Vec<LinkData>), String> {
@@ -1407,6 +1720,7 @@ mod tests {
         model::Workflow {
             id: "test".to_string(),
             name: "Test flow".to_string(),
+            version: model::WORKFLOW_VERSION,
             nodes,
             edges,
         }
